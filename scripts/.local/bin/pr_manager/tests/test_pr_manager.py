@@ -68,6 +68,7 @@ class FakeClient:
         self.calls: list[tuple[str, str]] = []
         self.merge_error = ""
         self.down = ""
+        self.search_error = ""
         self.bots = {"dependabot"}
 
     def login(self) -> str:
@@ -92,6 +93,8 @@ class FakeClient:
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         self.check_up()
         if "search(" in query:
+            if self.search_error:
+                raise pm.AppError(self.search_error)
             return self.search(variables)
         name = variables["name"]
         if name in self.fail:
@@ -136,7 +139,7 @@ class FakeClient:
         window = re.search(r"created:(\S+)\.\.(\S+)", query)
         found = []
         for name, nodes in self.repos.items():
-            if name in self.archived:
+            if name in self.archived and "archived:false" in query:
                 continue
             for node in nodes:
                 login = node["author"]["login"]
@@ -994,6 +997,33 @@ class UpdateModeTests(IsolatedTestCase):
         _, out, _ = run_main("list", "-x", "-A")
         self.assertIn("Extra 5", out)
         self.assertIn("Bobs", out)
+
+    def test_full_for_everyone_scans_when_the_search_fails(self) -> None:
+        for n in range(6):
+            self.client.repos[f"extra{n}"] = [node(20 + n, f"Extra {n}")]
+        self.client.search_error = "GitHub request failed after 4 attempts (HTTP 502)"
+        code, out, err = run_main("list", "-U", "-A")
+        self.assertEqual(code, 0, err)
+        self.assertIn("The search failed", err)
+        self.assertIn("scanning the repositories instead", err)
+        self.assertEqual(len(self.calls("GRAPHQL")), 9)  # every repository
+        self.assertIn("Extra 5", out)
+
+    def test_search_leaves_out_archived_repositories(self) -> None:
+        self.client.repos["old"] = [node(30, "In an archived repo")]
+        self.client.archived = {"old"}
+        _, out, _ = run_main("list", "-U")
+        self.assertNotIn("In an archived repo", out)
+        self.assertTrue(all("archived:false" in q for q in self.calls("SEARCH")))
+        for n in range(6):
+            self.client.repos[f"extra{n}"] = [node(20 + n, f"Extra {n}")]
+        run_main("list", "-U", "-A")
+        _, out, _ = run_main("list", "-x", "-A")
+        self.assertNotIn("In an archived repo", out)
+        self.assertNotIn("old", self.cache()["repos"])
+
+    def test_search_uses_small_pages(self) -> None:
+        self.assertLessEqual(pm.SEARCH_PAGE, 50)
 
     def test_full_with_repository_filters_scans(self) -> None:
         for n in range(6):

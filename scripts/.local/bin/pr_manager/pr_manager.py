@@ -137,7 +137,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.1.1"
+__version__ = "2.1.3"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -170,7 +170,9 @@ CACHE_SCHEMA = 1
 UPDATE_MODES = ("offline", "lazy", "quick", "full")
 # GitHub search returns at most this many results per query
 SEARCH_LIMIT = 1000
-SEARCH_PAGE = 100
+# Small pages: GitHub times out on large ones (mergeable is computed per pull
+# request), answering 502
+SEARCH_PAGE = 25
 SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
 # Pull requests refreshed by number in one GraphQL query
 NUMBERS_CHUNK = 50
@@ -991,9 +993,10 @@ def search_query(
     state: str,
     window: tuple[datetime, datetime] | None = None,
 ) -> str:
-    """The search text for the pull requests of an org in a state, optionally
-    of one author and created within a time window."""
-    parts = [f"org:{org}", "is:pr", STATE_QUALIFIERS[state]]
+    """The search text for the pull requests of an org's active (not archived)
+    repositories in a state, optionally of one author and created within a
+    time window."""
+    parts = [f"org:{org}", "is:pr", "archived:false", STATE_QUALIFIERS[state]]
     if author:
         parts.append(f"author:{author}")
     if window:
@@ -1579,12 +1582,22 @@ def sync_cache(
         return []
 
     everything = not (new_only or args.repo or args.exclude_repo or args.limit)
-    if everything and search_is_cheaper(client, args.org, states, len(active)):
-        print(f"{stamp()} Searching all pull requests ({', '.join(states)})")
-        found = [item for s in states for item in search_all(client, args.org, None, s)]
+    found: list[tuple[str, dict[str, Any]]] | None = None
+    if everything:
+        try:
+            if search_is_cheaper(client, args.org, states, len(active)):
+                print(f"{stamp()} Searching all pull requests ({', '.join(states)})")
+                found = [
+                    item
+                    for state in states
+                    for item in search_all(client, args.org, None, state)
+                ]
+        except AppError as exc:
+            warn(f"The search failed ({exc}); scanning the repositories instead")
+    failures: list[str] = []
+    if found is not None:
         apply_search(cache, None, states, found, active)
         save_cache(cache_file, cache)
-        failures: list[str] = []
     else:
         print(
             f"{stamp()} Scanning {len(scope)} of {len(active)} repositories "
