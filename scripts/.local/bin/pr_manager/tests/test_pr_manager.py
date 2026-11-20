@@ -181,10 +181,45 @@ class CommandLineTests(IsolatedTestCase):
     def test_conflicting_authors(self) -> None:
         self.assertEqual(run_main("list", "-a", "x", "-A")[0], 2)
 
-    def test_help_colors_with_always(self) -> None:
-        # argparse colors help only on 3.14+; the command must not fail anyway
-        code, _, _ = run_main("help", "-C", "always")
-        self.assertEqual(code, 0)
+    def test_help_follows_color(self) -> None:
+        for command in ("help", "list --help", "merge -h"):
+            _, out, _ = run_main(*command.split(), "-C", "always")
+            self.assertIn("\033[", out, command)
+            _, out, _ = run_main(*command.split(), "-C", "never")
+            self.assertNotIn("\033[", out, command)
+        os.environ["NO_COLOR"] = "1"
+        _, out, _ = run_main("help")
+        self.assertNotIn("\033[", out)
+
+    def test_help_has_groups_and_examples(self) -> None:
+        _, out, _ = run_main("merge", "--help", "-C", "never")
+        for text in (
+            "Merging:",
+            "Pull request filters:",
+            "GitHub access:",
+            "Examples:",
+        ):
+            self.assertIn(text, out)
+        self.assertIn("merge -n", out)
+
+    def test_colorize_help(self) -> None:
+        text = (
+            "usage: tool list [-h] [-r REGEX]\n\nGitHub access:\n"
+            "  -r, --repo REGEX      Only repos (see -e)\n"
+            "    sync      Refresh\n\nExamples:\n  tool list -A   # mine\n"
+        )
+        out = pm.colorize_help(text)
+        self.assertEqual(pm.re.sub(r"\033\[[0-9;]*m", "", out), text)
+        self.assertIn(f"{pm.COLOR_YELLOW_BOLD}GitHub access:", out)
+        self.assertIn(f"{pm.COLOR_GREEN_BOLD}--repo{pm.COLOR_RESET}", out)
+        self.assertIn(f"{pm.COLOR_BLUE}REGEX{pm.COLOR_RESET}", out)
+        self.assertIn(f"{pm.COLOR_GREEN_BOLD}sync{pm.COLOR_RESET}", out)
+        self.assertIn(f"{pm.COLOR_DIM}   # mine", out)
+
+    def test_stream_colored(self) -> None:
+        self.assertTrue(pm.stream_colored(io.StringIO(), "always"))
+        self.assertFalse(pm.stream_colored(io.StringIO(), "never"))
+        self.assertFalse(pm.stream_colored(io.StringIO(), "auto"))  # not a terminal
 
 
 class ParsingTests(IsolatedTestCase):

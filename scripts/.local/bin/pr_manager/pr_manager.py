@@ -29,9 +29,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -134,7 +135,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -521,22 +522,6 @@ def early_color(argv: Sequence[str]) -> str:
         config = load_config(*config_path(options.get("--config")), quiet=True)
     levels = (options.get("--color"), os.environ.get(ENV_COLOR), config.get(ENV_COLOR))
     return next((mode for mode in levels if mode in COLOR_MODES), COLOR_MODES[0])
-
-
-@contextlib.contextmanager
-def help_colors(mode: str) -> Iterator[None]:
-    """argparse (3.14+) colors only a terminal on its own; `always` colors any
-    output, as it does everywhere else."""
-    saved = os.environ.get("PYTHON_COLORS")
-    if mode == "always":
-        os.environ["PYTHON_COLORS"] = "1"
-    try:
-        yield
-    finally:
-        if saved is None:
-            os.environ.pop("PYTHON_COLORS", None)
-        else:
-            os.environ["PYTHON_COLORS"] = saved
 
 
 def reject_short_equals(
@@ -1446,8 +1431,77 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
 # ---------------------------------------------------------------------------
 
 
+HELP_MODE = ["auto"]  # the --color mode that applies to help and usage output
+OPTION_RE = re.compile(r"(?<![\w-])(--[a-z][a-z-]*|-[A-Za-z])(?![\w-])")
+METAVAR_RE = re.compile(r"\b[A-Z][A-Z_]+\b")
+HEADING_RE = re.compile(r"^[A-Za-z][A-Za-z ]*:$")
+
+
+def stream_colored(stream: Any, mode: str) -> bool:
+    """Whether output to `stream` is colored under the --color `mode`."""
+    if mode == "always":
+        return True
+    if mode == "never" or os.environ.get("NO_COLOR"):
+        return False
+    isatty = getattr(stream, "isatty", None)
+    return bool(isatty and isatty())
+
+
+def colorize_help(text: str) -> str:
+    """
+    Color help or usage text (what argparse 3.14+ does by itself): headings,
+    options, metavars, command names and the commands in the examples.
+    """
+
+    def options(chunk: str, metavars: bool) -> str:
+        chunk = OPTION_RE.sub(lambda m: f"{COLOR_GREEN_BOLD}{m[0]}{COLOR_RESET}", chunk)
+        if metavars:
+            chunk = METAVAR_RE.sub(lambda m: f"{COLOR_BLUE}{m[0]}{COLOR_RESET}", chunk)
+        return chunk
+
+    out: list[str] = []
+    in_usage = in_examples = False
+    for raw in text.split("\n"):
+        line = raw
+        if line.startswith("usage:"):
+            in_usage = True
+            line = f"{COLOR_BOLD}usage:{COLOR_RESET}{options(line[6:], True)}"
+        elif in_usage and line.strip():
+            line = options(line, True)
+        elif HEADING_RE.match(line):
+            in_usage = False
+            in_examples = line == "Examples:"
+            line = f"{COLOR_YELLOW_BOLD}{line}{COLOR_RESET}"
+        elif not line.strip():
+            in_usage = False
+        elif in_examples and (m := re.match(r"^(\s+)(\S+)(.*?)(\s+# .*)?$", line)):
+            line = f"{m[1]}{COLOR_BOLD}{m[2]}{COLOR_RESET}{options(m[3], False)}"
+            if m[4]:
+                line += f"{COLOR_DIM}{m[4]}{COLOR_RESET}"
+        elif m := re.match(r"^(\s+)(-.*?)(\s{2,}.*|)$", line):
+            line = f"{m[1]}{options(m[2], True)}{options(m[3], False)}"
+        elif m := re.match(r"^(    )([a-z][a-z-]*)(\s{2,}.*)$", line):
+            line = f"{m[1]}{COLOR_GREEN_BOLD}{m[2]}{COLOR_RESET}{options(m[3], False)}"
+        else:
+            line = options(line, False)
+        out.append(line)
+    return "\n".join(out)
+
+
+class HelpParser(argparse.ArgumentParser):
+    """An argument parser whose help and usage output is colored, following
+    --color, on every Python version (and even when the environment is
+    ignored with python -I)."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        stream = file or sys.stderr
+        if message and stream_colored(stream, HELP_MODE[0]):
+            message = colorize_help(message)
+        super()._print_message(message, file)
+
+
 def add_toggle(
-    parser: argparse.ArgumentParser,
+    parser: argparse.ArgumentParser | argparse._ArgumentGroup,
     flags: tuple[str, ...],
     dest: str,
     help_text: str,
@@ -1473,9 +1527,10 @@ def add_toggle(
     )
 
 
-def common_options() -> argparse.ArgumentParser:
+def common_options() -> HelpParser:
     """Options shared by every command (a parent parser)."""
-    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parent = HelpParser(add_help=False, allow_abbrev=False)
+    common = parent.add_argument_group("General options")
     common.add_argument(
         "-C",
         "--color",
@@ -1507,6 +1562,7 @@ def common_options() -> argparse.ArgumentParser:
             "from, then exit"
         ),
     )
+    common = parent.add_argument_group("GitHub access")
     group = common.add_mutually_exclusive_group()
     group.add_argument(
         "-k",
@@ -1528,6 +1584,7 @@ def common_options() -> argparse.ArgumentParser:
             f"{GITHUB_TOKEN_FILE_ENV} and {GITHUB_TOKEN_ENV})"
         ),
     )
+    common = parent.add_argument_group("Data and performance")
     common.add_argument(
         "-O",
         "--org",
@@ -1560,31 +1617,32 @@ def common_options() -> argparse.ArgumentParser:
             f"{DEFAULT_WORKERS})"
         ),
     )
-    return common
+    return parent
 
 
 def add_scope_arguments(parser: argparse.ArgumentParser) -> None:
     """Options that choose repositories (all commands that scan)."""
-    parser.add_argument(
+    group = parser.add_argument_group("Repository selection")
+    group.add_argument(
         "-r",
         "--repo",
         metavar="REGEX",
         help="Only repositories whose name matches the extended regex",
     )
-    parser.add_argument(
+    group.add_argument(
         "-e",
         "--exclude-repo",
         dest="exclude_repo",
         metavar="REGEX",
         help="Skip repositories matching the regex (applied after -r)",
     )
-    parser.add_argument(
+    group.add_argument(
         "-l",
         "--limit",
         metavar="RANGE",
         help="Repositories to use: N (the first N), N:M (N+1 to M) or :M",
     )
-    parser.add_argument(
+    group.add_argument(
         "-i",
         "--ignore-case",
         dest="ignore_case",
@@ -1596,20 +1654,21 @@ def add_scope_arguments(parser: argparse.ArgumentParser) -> None:
 def add_filter_arguments(parser: argparse.ArgumentParser) -> None:
     """Options that choose pull requests (list and merge)."""
     add_scope_arguments(parser)
-    parser.add_argument(
+    group = parser.add_argument_group("Pull request filters")
+    group.add_argument(
         "-t",
         "--title",
         metavar="REGEX",
         help="Only pull requests whose title matches the regex",
     )
-    parser.add_argument(
+    group.add_argument(
         "-T",
         "--exclude-title",
         dest="exclude_title",
         metavar="REGEX",
         help="Skip pull requests whose title matches the regex",
     )
-    who = parser.add_mutually_exclusive_group()
+    who = group.add_mutually_exclusive_group()
     who.add_argument(
         "-a",
         "--author",
@@ -1623,7 +1682,7 @@ def add_filter_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pull requests of every author",
     )
-    parser.add_argument(
+    group.add_argument(
         "-u",
         "--update",
         action="store_true",
@@ -1636,7 +1695,7 @@ def add_filter_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_state_argument(parser: argparse.ArgumentParser, default_text: str) -> None:
     """The -s/--state option."""
-    parser.add_argument(
+    parser.add_argument_group("Pull request states").add_argument(
         "-s",
         "--state",
         action="append",
@@ -1663,24 +1722,32 @@ def build_parser(
     prog: str = PROG, color: bool = True
 ) -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
     """Return the main parser and the parser of each command."""
-    colors: dict[str, Any] = {"color": color} if sys.version_info >= (3, 14) else {}
+    # argparse 3.14+ would color on its own; HelpParser does it for every version
+    colors: dict[str, Any] = {"color": False} if sys.version_info >= (3, 14) else {}
     common = common_options()
     leaves: dict[str, argparse.ArgumentParser] = {}
 
     def command_kwargs(summary: str) -> dict[str, Any]:
         return {
-            "description": f"{PROG_NAME} {__version__}\n{summary}",
+            "description": f"{PROG_NAME} {__version__}\n"
+            + "\n".join(textwrap.wrap(summary, 78)),
             "formatter_class": argparse.RawDescriptionHelpFormatter,
             "allow_abbrev": False,
             **colors,
         }
 
-    parser = argparse.ArgumentParser(
+    parser = HelpParser(
         prog=prog,
         epilog=(
-            "Run '%(prog)s COMMAND --help' for the options of a command. "
+            "Run '%(prog)s COMMAND --help' for the options of a command.\n"
             "'%(prog)s version' and '%(prog)s help' print the version and this "
             "help.\n\n"
+            "Examples:\n"
+            "  %(prog)s sync   # scan every repository for open pull requests\n"
+            "  %(prog)s list   # your open pull requests\n"
+            "  %(prog)s list -A -S approved -m mergeable   # everyone's ready\n"
+            "  %(prog)s merge -n   # preview what would be merged\n"
+            "  %(prog)s config   # settings and where each one comes from\n\n"
             "Settings are taken from the command line, then from environment variables "
             "(PR_MANAGER_COLOR, _CONFIG, _ORG, _CACHE_FILE, _WORKERS, _DELAY, "
             "_NO_INPUT), "
@@ -1698,10 +1765,15 @@ def build_parser(
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     def add_command(
-        name: str, summary: str, description: str
+        name: str, summary: str, description: str, examples: Sequence[str] = ()
     ) -> argparse.ArgumentParser:
+        epilog = "Examples:\n" + "\n".join(f"  %(prog)s {e}" for e in examples)
         sub = commands.add_parser(
-            name, parents=[common], help=summary, **command_kwargs(description)
+            name,
+            parents=[common],
+            help=summary,
+            epilog=epilog if examples else None,
+            **command_kwargs(description),
         )
         add_version(sub)
         leaves[name] = sub
@@ -1714,6 +1786,11 @@ def build_parser(
         "and scan the "
         "others for pull requests. Without options all repositories are rescanned for "
         "open pull requests.",
+        (
+            "   # scan all repositories for open pull requests",
+            "-s all -r '^api'   # open, closed and merged PRs of matching repositories",
+            "-N   # only repositories not scanned yet (resumes an interrupted sync)",
+        ),
     )
     add_scope_arguments(sync)
     add_state_argument(sync, "Default: open.")
@@ -1735,10 +1812,17 @@ def build_parser(
         "is empty). "
         "Columns the filters fix, such as the author, are left out and named in a "
         "Filters line.",
+        (
+            "   # your open pull requests",
+            "-A -S approved -m mergeable   # everyone's pull requests ready to merge",
+            "-s open,merged -A -o age   # newest first, open and merged",
+            "-u -r 'api|service' -i   # refresh these repositories first",
+        ),
     )
     add_filter_arguments(listing)
     add_state_argument(listing, "Default: open.")
-    listing.add_argument(
+    shown = listing.add_argument_group("Review and sorting")
+    shown.add_argument(
         "-S",
         "--status",
         choices=tuple(STATUS_FILTERS),
@@ -1747,20 +1831,20 @@ def build_parser(
             "requested), none, not-approved"
         ),
     )
-    listing.add_argument(
+    shown.add_argument(
         "-m",
         "--mergeable",
         choices=tuple(MERGEABLE_FILTERS),
         help="Mergeability: mergeable, conflicting, unknown, not-mergeable",
     )
-    listing.add_argument(
+    shown.add_argument(
         "-o",
         "--sort",
         choices=SORT_FIELDS,
         default="repo",
         help="Sort by this column (default: repo; age ascending is newest first)",
     )
-    listing.add_argument(
+    shown.add_argument(
         "-R", "--reverse", action="store_true", help="Reverse the sort order"
     )
 
@@ -1772,22 +1856,28 @@ def build_parser(
         "Each one is checked again on GitHub right before merging, merged with a "
         "merge commit and "
         "its branch deleted.",
+        (
+            "-n   # preview, merge nothing",
+            "-y -d 30 -r my-service   # no questions, 30 seconds between merges",
+            "-n -t 'dependabot|renovate' -A   # preview bot pull requests of everyone",
+        ),
     )
     add_filter_arguments(merge)
-    merge.add_argument(
+    merging = merge.add_argument_group("Merging")
+    merging.add_argument(
         "-n",
         "--dry-run",
         dest="dry_run",
         action="store_true",
         help="Show what would be merged without merging",
     )
-    merge.add_argument(
+    merging.add_argument(
         "-y",
         "--yes",
         action="store_true",
         help="Merge without asking for each pull request",
     )
-    merge.add_argument(
+    merging.add_argument(
         "-d",
         "--delay",
         type=int,
@@ -1799,7 +1889,7 @@ def build_parser(
         ),
     )
     add_toggle(
-        merge,
+        merging,
         ("-I", "--no-input"),
         "no_input",
         "Never prompt; fail instead (env: PR_MANAGER_NO_INPUT)",
@@ -1814,6 +1904,10 @@ def build_parser(
         "config file with its line number, or default). Nothing is contacted or "
         "changed. "
         "Append --show-config to any command to check a whole command line.",
+        (
+            "   # all settings and their sources",
+            "-c ~/.config/pr-manager/team.conf   # with another config file",
+        ),
     )
     return parser, leaves
 
@@ -1827,6 +1921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line tool and return its exit code."""
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = early_color(argv)
+    HELP_MODE[0] = mode
     parser, leaves = build_parser(color=mode != "never")
 
     # `version` and `help` as the command win over everything else
@@ -1834,17 +1929,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{PROG_NAME} {__version__}")
         return 0
     if argv and argv[0] == "help":
-        with help_colors(mode):
-            parser.print_help()
+        parser.print_help()
         return 0
 
     leaf = leaves.get(argv[0], parser) if argv else parser
-    with help_colors(mode):
-        reject_short_equals(leaf, argv, SHORT_VALUE_OPTS)
-        args, extras = parser.parse_known_args(argv)
-        extras = [arg for arg in extras if arg != "--"]
-        if extras:
-            leaf.error(f"unrecognized arguments: {' '.join(extras)}")
+    reject_short_equals(leaf, argv, SHORT_VALUE_OPTS)
+    args, extras = parser.parse_known_args(argv)
+    extras = [arg for arg in extras if arg != "--"]
+    if extras:
+        leaf.error(f"unrecognized arguments: {' '.join(extras)}")
 
     resolve_color(mode)
     try:
