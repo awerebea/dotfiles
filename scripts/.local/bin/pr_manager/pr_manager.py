@@ -23,6 +23,7 @@ import argparse
 import atexit
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -135,16 +136,19 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
 PROG = Path(sys.argv[0]).name
 # Short options that take a value (kept in sync with the parser)
-SHORT_VALUE_OPTS = "CcDkKOwdrtTelaSsmo"
+SHORT_VALUE_OPTS = "CcDkKOLwdrtTelaSsmo"
 COLOR_MODES = ("auto", "always", "never")
 ENV_COLOR = "PR_MANAGER_COLOR"
 ENV_CONFIG = "PR_MANAGER_CONFIG"
+# --log-level: what the log messages on stderr include; every level also
+# includes the more severe ones. -v is the same as --log-level info.
+LOG_LEVELS = ("error", "warning", "info", "debug")
 
 GITHUB_ORGANIZATION = "example-org"
 GITHUB_API = "https://api.github.com"
@@ -244,6 +248,34 @@ def warn(message: str) -> None:
     )
 
 
+class StderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """Log to whatever sys.stderr is now (it is replaced when output is captured)."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stderr
+        super().emit(record)
+
+
+def configure_logging(level: str) -> None:
+    """Send log messages of the given level (see LOG_LEVELS) and above to stderr."""
+    handler = StderrHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(level.upper())
+
+
+def log_settings(args: argparse.Namespace, config_file: Path) -> None:
+    """Log where the settings came from and their resolved values (-v)."""
+    if not logging.getLogger().isEnabledFor(logging.INFO):
+        return
+    if config_file.is_file():
+        logging.info("Config file: %s", config_file)
+    for setting in SETTINGS:
+        if hasattr(args, setting.dest):
+            logging.info("Setting %s = %s", setting.key, getattr(args, setting.dest))
+
+
 def stamp() -> str:
     """The colored [HH:MM:SS] prefix of progress lines."""
     return paint(time.strftime("[%H:%M:%S]"), COLOR_DIM)
@@ -269,6 +301,14 @@ class Setting:
 
 SETTINGS = (
     Setting(ENV_COLOR, "color", "choice", COLOR_MODES[0], "--color", COLOR_MODES),
+    Setting(
+        "PR_MANAGER_LOG_LEVEL",
+        "log_level",
+        "choice",
+        "warning",
+        "--log-level",
+        LOG_LEVELS,
+    ),
     Setting("PR_MANAGER_ORG", "org", "str", GITHUB_ORGANIZATION, "--org"),
     Setting("PR_MANAGER_CACHE_FILE", "cache_file", "str", "", "--cache-file"),
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
@@ -738,7 +778,9 @@ class Client:
                 )
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last = f"{type(exc).__name__}"
+                logging.debug("%s %s -> %s", method, url, last)
             else:
+                logging.debug("%s %s -> %s", method, url, response.status_code)
                 if response.status_code == HTTP_UNAUTHORIZED:
                     raise AppError("GitHub rejected the token (401 Unauthorized)")
                 limited = response.status_code == HTTP_TOO_MANY_REQUESTS or (
@@ -757,6 +799,15 @@ class Client:
                     return response
                 last = f"HTTP {response.status_code}"
             if attempt < len(RETRY_DELAYS):
+                logging.warning(
+                    "%s %s failed (%s); retrying in %ss (attempt %s of %s)",
+                    method,
+                    path,
+                    last,
+                    RETRY_DELAYS[attempt],
+                    attempt + 1,
+                    len(RETRY_DELAYS) + 1,
+                )
                 time.sleep(RETRY_DELAYS[attempt])
         raise AppError(
             f"GitHub request failed after {len(RETRY_DELAYS) + 1} attempts: {method} "
@@ -911,6 +962,7 @@ def load_cache(path: Path, org: str) -> dict[str, Any]:
             or schema
     """
     if not path.is_file():
+        logging.info("No cache file at %s yet", path)
         return empty_cache(org)
     try:
         cache = json.loads(path.read_text(encoding="utf-8"))
@@ -935,6 +987,7 @@ def save_cache(path: Path, cache: dict[str, Any]) -> None:
     tmp = path.with_name(f"{path.name}.tmp")
     tmp.write_text(json.dumps(cache, indent=1, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
+    logging.info("Saved the cache to %s", path)
 
 
 def apply_scan(
@@ -1192,7 +1245,9 @@ def sync_cache(
                 name = futures[future]
                 done += 1
                 try:
-                    apply_scan(cache, name, future.result(), states)
+                    found = future.result()
+                    logging.debug("%s: %s pull requests", name, len(found))
+                    apply_scan(cache, name, found, states)
                 except AppError as exc:
                     failures.append(f"{name}: {exc}")
                 terminal_progress(done, len(scope), name)
@@ -1552,6 +1607,24 @@ def common_options() -> HelpParser:
             f"Config file of KEY=VALUE lines (env: {ENV_CONFIG}; default: "
             f"~/.config/{PROG_NAME}/{PROG_NAME}.conf)"
         ),
+    )
+    common.add_argument(
+        "-L",
+        "--log-level",
+        dest="log_level",
+        choices=LOG_LEVELS,
+        default=None,
+        help=(
+            "What to log on stderr: error, warning, info (settings, cache and "
+            "scan steps) or debug (every API request); env: PR_MANAGER_LOG_LEVEL, "
+            "default: warning"
+        ),
+    )
+    common.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Same as --log-level info (unless a more detailed level is set)",
     )
     common.add_argument(
         "--show-config",
@@ -1948,6 +2021,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return show_config(args, config_file, args.config_values, lines)
         resolve_settings(args, args.config_values)
         resolve_color(args.color)
+        if args.verbose and LOG_LEVELS.index(args.log_level) < LOG_LEVELS.index("info"):
+            args.log_level = "info"
+        configure_logging(args.log_level)
+        log_settings(args, config_file)
         if args.workers < 1:
             leaf.error("--workers must be at least 1")
         return COMMANDS[args.command](args)

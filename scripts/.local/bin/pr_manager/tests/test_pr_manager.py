@@ -607,6 +607,50 @@ class MergeTests(IsolatedTestCase):
         self.assertIn("pull/3", out)
 
 
+class LoggingTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {"api": [node(1)]}
+
+    def test_default_level_is_quiet(self) -> None:
+        _, _, err = run_main("sync")
+        self.assertEqual(err, "")
+
+    def test_info_logs_settings_and_cache(self) -> None:
+        _, _, err = run_main("sync", "--log-level", "info")
+        self.assertIn("Setting PR_MANAGER_WORKERS = 20", err)
+        self.assertIn("Saved the cache to", err)
+        self.assertNotIn("1 pull requests", err)
+
+    def test_debug_logs_scan_details(self) -> None:
+        _, _, err = run_main("sync", "-L", "debug")
+        self.assertIn("api: 1 pull requests", err)
+        self.assertIn("Saved the cache to", err)
+
+    def test_verbose_is_info(self) -> None:
+        _, _, err = run_main("sync", "-v")
+        self.assertIn("Saved the cache to", err)
+        _, _, err = run_main("sync", "-v", "-L", "debug")
+        self.assertIn("api: 1 pull requests", err)  # a more detailed level wins
+
+    def test_level_from_environment_and_config(self) -> None:
+        os.environ["PR_MANAGER_LOG_LEVEL"] = "info"
+        _, _, err = run_main("sync")
+        self.assertIn("Setting PR_MANAGER_LOG_LEVEL = info", err)
+        code, out, _ = run_main("config", "-L", "debug")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"PR_MANAGER_LOG_LEVEL\s+debug\s+command line")
+
+    def test_invalid_level(self) -> None:
+        code, _, err = run_main("sync", "-L", "loud")
+        self.assertEqual(code, 2)
+        self.assertIn("invalid choice", err)
+        os.environ["PR_MANAGER_LOG_LEVEL"] = "loud"
+        code, _, err = run_main("sync")
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid PR_MANAGER_LOG_LEVEL", err)
+
+
 class ClientTests(IsolatedTestCase):
     def response(
         self, status: int, body: Any = None, headers: dict[str, str] | None = None
@@ -632,6 +676,21 @@ class ClientTests(IsolatedTestCase):
         with mock.patch.object(pm.time, "sleep") as sleep:
             self.assertEqual(client.login(), "me")
         sleep.assert_called_once_with(pm.RETRY_DELAYS[0])
+
+    def test_requests_and_retries_are_logged(self) -> None:
+        client = self.build_client(
+            self.response(502), self.response(200, {"login": "me"})
+        )
+        with (
+            mock.patch.object(pm.time, "sleep"),
+            self.assertLogs(level="DEBUG") as logs,
+        ):
+            client.login()
+        text = "\n".join(logs.output)
+        self.assertIn("GET https://api.github.com/user -> 502", text)
+        self.assertIn("retrying in 5s (attempt 1 of 4)", text)
+        self.assertIn("-> 200", text)
+        self.assertNotIn("Bearer", text)
 
     def test_gives_up_after_the_retries(self) -> None:
         client = self.build_client(*[self.response(503)] * (len(pm.RETRY_DELAYS) + 1))
