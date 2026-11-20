@@ -137,7 +137,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.1.3"
+__version__ = "2.3.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -174,6 +174,8 @@ SEARCH_LIMIT = 1000
 # request), answering 502
 SEARCH_PAGE = 25
 SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
+# New repositories are named in the sync summary up to this many
+NEW_NAMES_SHOWN = 5
 # Pull requests refreshed by number in one GraphQL query
 NUMBERS_CHUNK = 50
 DEFAULT_WORKERS = 20
@@ -887,8 +889,11 @@ def make_client(token: str) -> Client:
     return Client(token)
 
 
-def list_org_repositories(client: Client, org: str) -> list[dict[str, Any]]:
-    """All repositories of the organization (name and archived flag)."""
+def list_org_repositories(
+    client: Client, org: str, on_page: Callable[[int], None] | None = None
+) -> list[dict[str, Any]]:
+    """All repositories of the organization (name and archived flag);
+    `on_page` is told how many were found after each page."""
     repos: list[dict[str, Any]] = []
     page = 1
     while True:
@@ -900,6 +905,8 @@ def list_org_repositories(client: Client, org: str) -> list[dict[str, Any]]:
         repos.extend(
             {"name": r["name"], "archived": bool(r.get("archived"))} for r in batch
         )
+        if on_page:
+            on_page(len(repos))
         if len(batch) < 100:  # noqa: PLR2004
             break
         page += 1
@@ -1005,7 +1012,11 @@ def search_query(
 
 
 def run_search(
-    client: Client, query: str, probe: bool = False, accept_over: bool = False
+    client: Client,
+    query: str,
+    probe: bool = False,
+    accept_over: bool = False,
+    on_page: Callable[[list[tuple[str, dict[str, Any]]], int], None] | None = None,
 ) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
     """
     Run one search and collect its results as (repository, pull request).
@@ -1013,6 +1024,7 @@ def run_search(
     Returns the number of matches and the results; the results are left empty
     when only counting (`probe`) or when there are more matches than GitHub
     returns for one query (unless `accept_over`), so the caller can split it.
+    `on_page` is given the results so far and how many match after each page.
     """
     found: list[tuple[str, dict[str, Any]]] = []
     cursor: str | None = None
@@ -1028,6 +1040,8 @@ def run_search(
         for node in result.get("nodes") or []:
             if node and node.get("number") is not None:
                 found.append((node["repository"]["name"], normalize_pr(node)))
+        if on_page:
+            on_page(found, count)
         info = result.get("pageInfo") or {}
         if not info.get("hasNextPage"):
             return count, found
@@ -1035,18 +1049,34 @@ def run_search(
 
 
 def search_all(
-    client: Client, org: str, author: str | None, state: str
+    client: Client,
+    org: str,
+    author: str | None,
+    state: str,
+    on_progress: Callable[[int, int, int], None] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """
     Every pull request of an org in a state (of one author, or of everyone).
     A query that matches more than GitHub returns is split into halves by
-    creation time until every part fits.
+    creation time until every part fits. `on_progress` is told how many were
+    found, how many there are in all and in how many repositories.
     """
     found: list[tuple[str, dict[str, Any]]] = []
+    total = 0
 
     def visit(window: tuple[datetime, datetime] | None) -> None:
+        nonlocal total
+        base = len(found)
+
+        def page(items: list[tuple[str, dict[str, Any]]], count: int) -> None:
+            if on_progress:
+                repos = {repo for repo, _ in (*found, *items)}
+                on_progress(base + len(items), total or count, len(repos))
+
         query = search_query(org, author, state, window)
-        count, items = run_search(client, query)
+        count, items = run_search(client, query, on_page=page)
+        if window is None:
+            total = count
         if count <= SEARCH_LIMIT:
             found.extend(items)
             return
@@ -1067,16 +1097,30 @@ def search_all(
     return found
 
 
+def search_label(state: str, repos: int) -> str:
+    """What the numbers of a search progress bar count."""
+    return f"{state} pull requests processed ({repos} repositories)"
+
+
 def search_author_prs(
-    client: Client, org: str, author: str, states: Sequence[str]
+    client: Client,
+    org: str,
+    author: str,
+    states: Sequence[str],
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """The pull requests of one author in the given states; a bot is found
     by its `app/` name when its plain login matches nothing."""
     found: list[tuple[str, dict[str, Any]]] = []
     for state in states:
-        items = search_all(client, org, author, state)
+
+        def progress(done: int, total: int, repos: int, state: str = state) -> None:
+            if on_progress:
+                on_progress(done, total, search_label(state, repos))
+
+        items = search_all(client, org, author, state, progress)
         if not items and not author.startswith("app/"):
-            items = search_all(client, org, f"app/{author}", state)
+            items = search_all(client, org, f"app/{author}", state, progress)
         found.extend(items)
     return found
 
@@ -1477,10 +1521,62 @@ def render_table(
 # ---------------------------------------------------------------------------
 
 
-def terminal_progress(done: int, total: int, label: str) -> None:
-    """A one-line progress counter on stderr (terminals only)."""
+BAR_WIDTH = 20
+BAR_FULL, BAR_EMPTY = "\u2588", "\u2591"
+
+
+def render_bar(share: float, unicode: bool, width: int = BAR_WIDTH) -> tuple[str, str]:
+    """
+    The filled and the empty part of a progress bar for a share from 0 to 1:
+    full and light blocks on a terminal that can show them, otherwise
+    [====>   ] in ASCII (the brackets belong to the filled and empty parts).
+    """
+    whole = round(share * width)
+    if not unicode:
+        head = ">" if 0 < whole < width else ""
+        return "[" + "=" * whole + head, " " * (width - whole - len(head)) + "]"
+    return BAR_FULL * whole, BAR_EMPTY * (width - whole)
+
+
+ANSI_RE = re.compile(r"(\033\[[0-9;]*m)")
+
+
+def truncate_visible(text: str, width: int) -> str:
+    """Cut text to `width` visible characters; color codes take no room."""
+    out: list[str] = []
+    room = width
+    for piece in ANSI_RE.split(text):
+        if ANSI_RE.fullmatch(piece):
+            out.append(piece)
+        else:
+            out.append(piece[: max(room, 0)])
+            room -= len(piece)
+    return "".join(out)
+
+
+def terminal_status(text: str) -> None:
+    """Replace the status line on stderr with `text` (terminals only)."""
     if sys.stderr.isatty():
-        print(f"\r\033[K[{done}/{total}] {label}", end="", file=sys.stderr, flush=True)
+        width = shutil.get_terminal_size((80, 24)).columns - 1
+        line = truncate_visible(text, width)
+        print(f"\r\033[K{line}", end="", file=sys.stderr, flush=True)
+
+
+def end_progress() -> None:
+    """Clear the status line (terminals only)."""
+    if sys.stderr.isatty():
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+
+def terminal_progress(done: int, total: int, label: str) -> None:
+    """A progress bar with a counter and a label on one line of stderr
+    (terminals only)."""
+    if not sys.stderr.isatty():
+        return
+    share = min(done / total, 1.0) if total else 1.0
+    filled, empty = render_bar(share, unicode_ok(sys.stderr))
+    bar = paint(filled, COLOR_GREEN, stderr=True) + paint(empty, COLOR_DIM, stderr=True)
+    terminal_status(f"{bar} {int(share * 100):3d}% {done}/{total} {label}")
 
 
 def scan_repositories(
@@ -1515,12 +1611,11 @@ def scan_repositories(
                     apply_scan(cache, name, found, states)
                 except AppError as exc:
                     failures.append(f"{name}: {exc}")
-                terminal_progress(done, len(scope), name)
+                terminal_progress(done, len(scope), "repositories scanned")
                 if done % SAVE_EVERY == 0:
                     save_cache(cache_file, cache)
     finally:
-        if sys.stderr.isatty():
-            print("\r\033[K", end="", file=sys.stderr)
+        end_progress()
         save_cache(cache_file, cache)
     for failure in failures:
         print(f"{paint('Failed', COLOR_RED_BOLD)} {failure}", file=sys.stderr)
@@ -1558,8 +1653,23 @@ def sync_cache(
         The failures, one text per repository that could not be scanned
     """
     print(f"{stamp()} Listing repositories of {args.org}")
-    repos = list_org_repositories(client, args.org)
+    try:
+        repos = list_org_repositories(
+            client, args.org, lambda n: terminal_status(f"{n} repositories so far")
+        )
+    finally:
+        end_progress()
     active = [r["name"] for r in repos if not r["archived"]]
+    known = set(cache["repos"])
+    new = [name for name in active if name not in known] if known else []
+    summary = (
+        f"{stamp()} Found {len(repos)} repositories in {args.org}: "
+        f"{len(active)} active, {len(repos) - len(active)} archived"
+    )
+    if new:
+        names = f" ({', '.join(new)})" if len(new) <= NEW_NAMES_SHOWN else ""
+        summary += f", {len(new)} new since the last sync{names}"
+    print(summary)
     pruned = [name for name in list(cache["repos"]) if name not in active]
     for name in pruned:
         del cache["repos"][name]
@@ -1585,15 +1695,23 @@ def sync_cache(
     found: list[tuple[str, dict[str, Any]]] | None = None
     if everything:
         try:
+            print(f"{stamp()} Counting pull requests ({', '.join(states)})")
             if search_is_cheaper(client, args.org, states, len(active)):
                 print(f"{stamp()} Searching all pull requests ({', '.join(states)})")
-                found = [
-                    item
-                    for state in states
-                    for item in search_all(client, args.org, None, state)
-                ]
+                found = []
+                for state in states:
+
+                    def progress(
+                        done: int, total: int, repos: int, state: str = state
+                    ) -> None:
+                        terminal_progress(done, total, search_label(state, repos))
+
+                    found.extend(search_all(client, args.org, None, state, progress))
         except AppError as exc:
+            end_progress()
             warn(f"The search failed ({exc}); scanning the repositories instead")
+        finally:
+            end_progress()
     failures: list[str] = []
     if found is not None:
         apply_search(cache, None, states, found, active)
@@ -1606,8 +1724,8 @@ def sync_cache(
         failures = scan_repositories(client, cache, cache_file, args, scope, states)
     total_prs = sum(len(e["prs"]) for e in cache["repos"].values())
     print(
-        f"{stamp()} Collected {len(scope) - len(failures)} repositories, "
-        f"{total_prs} pull requests cached in {cache_file}"
+        f"{stamp()} Collected {len(scope) - len(failures)} of {len(active)} active "
+        f"repositories, {total_prs} pull requests cached in {cache_file}"
     )
     return failures
 
@@ -1740,7 +1858,12 @@ def update_cache(
         failures = sync_cache(client, ctx.cache, ctx.cache_file, args, states, False)
     else:
         print(f"{stamp()} Searching pull requests of {author} ({', '.join(states)})")
-        found = search_author_prs(client, args.org, author, states)
+        try:
+            found = search_author_prs(
+                client, args.org, author, states, terminal_progress
+            )
+        finally:
+            end_progress()
         apply_search(ctx.cache, author, states, found)
         save_cache(ctx.cache_file, ctx.cache)
         print(f"{stamp()} Found {len(found)} pull requests of {author}")
@@ -1763,6 +1886,8 @@ def refresh_pull_requests(
     if not by_repo:
         return
     failures: list[str] = []
+    total = len(rows)
+    refreshed = 0
     with ThreadPoolExecutor(max_workers=max(args.workers, 1)) as pool:
         futures = {
             pool.submit(fetch_prs_by_numbers, client, args.org, repo, numbers): repo
@@ -1774,6 +1899,9 @@ def refresh_pull_requests(
                 apply_refresh(ctx.cache, repo, future.result(), states)
             except AppError as exc:
                 failures.append(f"{repo}: {exc}")
+            refreshed += len(by_repo[repo])
+            terminal_progress(refreshed, total, "pull requests refreshed")
+    end_progress()
     save_cache(ctx.cache_file, ctx.cache)
     if failures:
         for failure in failures:

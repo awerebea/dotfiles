@@ -446,6 +446,33 @@ class SyncTests(IsolatedTestCase):
         self.assertEqual([p["number"] for p in cache["repos"]["api"]["prs"]], [1])
         self.assertIn("2 pull requests cached", out)
 
+    def test_sync_reports_the_repositories_of_the_org(self) -> None:
+        _, out, _ = run_main("sync")
+        self.assertIn("Found 3 repositories in example-org: 2 active, 1 archived", out)
+        self.assertNotIn("new since", out)  # nothing to compare with the first time
+        self.assertIn("Collected 2 of 2 active repositories", out)
+
+    def test_sync_names_the_new_repositories(self) -> None:
+        run_main("sync")
+        self.client.repos["fresh"] = [node(9, "Brand new")]
+        _, out, _ = run_main("sync")
+        self.assertIn(
+            "Found 4 repositories in example-org: 3 active, 1 archived, "
+            "1 new since the last sync (fresh)",
+            out,
+        )
+        self.assertIn("Collected 3 of 3 active repositories", out)
+        for n in range(6):
+            self.client.repos[f"more{n}"] = [node(30 + n)]
+        _, out, _ = run_main("sync")
+        self.assertIn("6 new since the last sync", out)
+        self.assertNotIn("(more0", out)  # too many to name
+
+    def test_filters_show_how_many_of_all_repositories_were_scanned(self) -> None:
+        _, out, _ = run_main("sync", "-r", "^api$")
+        self.assertIn("Scanning 1 of 2 repositories", out)
+        self.assertIn("Collected 1 of 2 active repositories", out)
+
     def test_sync_states_keep_other_states(self) -> None:
         run_main("sync")
         run_main("sync", "-s", "merged", "-r", "^api$")
@@ -1064,6 +1091,145 @@ class UpdateModeTests(IsolatedTestCase):
         _, out, _ = run_main("merge", "-n")
         self.assertNotIn("pull/1", out)
         self.assertIn("pull/4", out)
+
+
+class TtyStringIO(io.StringIO):
+    """A captured stream that claims to be a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class ProgressTests(IsolatedTestCase):
+    def draw(self, done: int, total: int, unicode: bool = True) -> str:
+        err = TtyStringIO()
+        with (
+            contextlib.redirect_stderr(err),
+            mock.patch.object(pm, "unicode_ok", return_value=unicode),
+        ):
+            pm.terminal_progress(done, total, "label")
+        return err.getvalue()
+
+    def test_bar_on_a_terminal(self) -> None:
+        out = self.draw(5, 10)
+        self.assertIn(" 50% 5/10 label", out)
+        self.assertIn("\u2588" * 10 + "\u2591" * 10, out)
+        self.assertIn("100% 10/10", self.draw(10, 10))
+        self.assertIn("100%", self.draw(3, 0))  # nothing to do is complete
+
+    def test_bar_uses_full_and_light_blocks_only(self) -> None:
+        for share in (0.01, 0.3, 0.52, 0.99):
+            filled, empty = pm.render_bar(share, True)
+            self.assertEqual(set(filled) | {"\u2588"}, {"\u2588"}, share)
+            self.assertEqual(set(empty) | {"\u2591"}, {"\u2591"}, share)
+            self.assertEqual(len(filled) + len(empty), pm.BAR_WIDTH, share)
+        self.assertEqual(pm.render_bar(0, True), ("", "\u2591" * pm.BAR_WIDTH))
+        self.assertEqual(pm.render_bar(1, True), ("\u2588" * pm.BAR_WIDTH, ""))
+
+    def test_bar_in_ascii(self) -> None:
+        self.assertEqual(
+            pm.render_bar(0.5, False), ("[" + "=" * 10 + ">", " " * 9 + "]")
+        )
+        self.assertEqual(pm.render_bar(0, False), ("[", " " * pm.BAR_WIDTH + "]"))
+        self.assertEqual(pm.render_bar(1, False), ("[" + "=" * pm.BAR_WIDTH, "]"))
+        out = self.draw(5, 10, unicode=False)
+        self.assertTrue(out.isascii())
+        self.assertIn("[" + "=" * 10 + ">" + " " * 9 + "]  50% 5/10", out)
+
+    def test_truncation_ignores_color_codes(self) -> None:
+        text = f"{pm.COLOR_GREEN}abcdef{pm.COLOR_RESET}ghij"
+        self.assertEqual(
+            pm.truncate_visible(text, 8), f"{pm.COLOR_GREEN}abcdef{pm.COLOR_RESET}gh"
+        )
+        self.assertEqual(
+            pm.truncate_visible(text, 3), f"{pm.COLOR_GREEN}abc{pm.COLOR_RESET}"
+        )
+        self.assertEqual(pm.truncate_visible("plain", 99), "plain")
+
+    def test_nothing_is_drawn_when_stderr_is_not_a_terminal(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pm.terminal_progress(1, 2, "x")
+            pm.terminal_status("x")
+            pm.end_progress()
+        self.assertEqual(err.getvalue(), "")
+
+    def test_search_reports_progress(self) -> None:
+        client = FakeClient()
+        client.repos = {
+            "api": [node(n, createdAt=f"2021-0{n}-01T00:00:00Z") for n in range(1, 8)]
+        }
+        seen: list[tuple[int, int, int]] = []
+        with (
+            mock.patch.object(pm, "SEARCH_PAGE", 2),
+            mock.patch.object(pm, "SEARCH_LIMIT", 4),
+        ):
+            found = pm.search_all(
+                client,
+                "example-org",
+                None,
+                "open",
+                lambda d, t, r: seen.append((d, t, r)),
+            )
+        self.assertEqual(len(found), 7)
+        self.assertTrue(seen)
+        self.assertEqual({total for _, total, _ in seen}, {7})
+        self.assertEqual(seen[-1][0], 7)
+        self.assertEqual([d for d, _, _ in seen], sorted(d for d, _, _ in seen))
+        self.assertEqual(seen[-1][2], 1)  # all in one repository
+
+    def test_listing_reports_progress(self) -> None:
+        client = FakeClient()
+        client.repos = {"a": [], "b": []}
+        seen: list[int] = []
+        pm.list_org_repositories(client, "example-org", seen.append)
+        self.assertEqual(seen, [2])
+
+    def test_a_full_update_shows_the_steps_on_a_terminal(self) -> None:
+        client = self.client
+        client.repos = {"api": [node(1)]}
+        for n in range(6):
+            client.repos[f"extra{n}"] = [node(20 + n, f"Extra {n}")]
+        err = TtyStringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pm.main(["list", "-U", "-A"])
+        self.assertEqual(code, 0)
+        self.assertIn("repositories so far", err.getvalue())
+        self.assertRegex(
+            err.getvalue(), r"7/7 open pull requests processed \(7 repositories\)"
+        )
+        self.assertTrue(err.getvalue().endswith("\r\033[K"))  # the line is cleared
+
+
+class ProgressLabelTests(IsolatedTestCase):
+    """What the numbers of each progress bar count."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [node(1, "Mine"), node(2, "Bobs", author={"login": "bob"})],
+            "web": [node(3, "Web")],
+            "docs": [node(4, "Docs")],
+        }
+        run_main("list")  # collect and remember the login
+
+    def stderr_of(self, *argv: str) -> str:
+        err = TtyStringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            pm.main(list(argv))
+        return err.getvalue()
+
+    def test_refresh_counts_pull_requests(self) -> None:
+        err = self.stderr_of("list")
+        self.assertIn("3/3 pull requests refreshed", err)
+
+    def test_repository_scan_counts_repositories(self) -> None:
+        err = self.stderr_of("list", "-u")
+        self.assertIn("3/3 repositories scanned", err)
+
+    def test_search_counts_pull_requests_and_repositories(self) -> None:
+        err = self.stderr_of("list", "-U")
+        self.assertIn("3/3 open pull requests processed (3 repositories)", err)
 
 
 class ClientTests(IsolatedTestCase):
