@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -36,6 +37,7 @@ def load_module() -> Any:
 
 
 pm = load_module()
+REAL_UNICODE_OK = pm.unicode_ok
 
 
 def node(number: int, title: str = "Fix", **fields: Any) -> dict[str, Any]:
@@ -65,11 +67,19 @@ class FakeClient:
         self.fail: set[str] = set()
         self.calls: list[tuple[str, str]] = []
         self.merge_error = ""
+        self.down = ""
+        self.bots = {"dependabot"}
 
     def login(self) -> str:
+        self.check_up()
         return "me"
 
+    def check_up(self) -> None:
+        if self.down:
+            raise pm.AppError(self.down)
+
     def rest(self, method: str, path: str, **kwargs: Any) -> Any:
+        self.check_up()
         self.calls.append((method, path))
         if method == "GET" and path.endswith("/repos"):
             if kwargs["params"]["page"] > 1:
@@ -80,12 +90,15 @@ class FakeClient:
         return {}
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        self.check_up()
+        if "search(" in query:
+            return self.search(variables)
         name = variables["name"]
-        self.calls.append(("GRAPHQL", name))
         if name in self.fail:
             raise pm.AppError(f"boom {name}")
         nodes = self.repos[name]
-        if "pullRequest(number" in query:
+        if "pullRequest(number" in query and "$number" in query:
+            self.calls.append(("GRAPHQL", name))
             found = [n for n in nodes if n["number"] == variables["number"]]
             pr = dict(
                 found[0],
@@ -93,11 +106,58 @@ class FakeClient:
                 headRepository={"nameWithOwner": f"example-org/{name}"},
             )
             return {"repository": {"pullRequest": pr if found else None}}
+        aliases = re.findall(r"pr(\d+): pullRequest", query)
+        if aliases:
+            self.calls.append(("NUMBERS", name))
+            by_number = {n["number"]: n for n in nodes}
+            return {"repository": {f"pr{a}": by_number.get(int(a)) for a in aliases}}
+        self.calls.append(("GRAPHQL", name))
         wanted = set(variables["states"])
         chosen = [n for n in nodes if n["state"] in wanted]
         return {
             "repository": {
                 "pullRequests": {"nodes": chosen, "pageInfo": {"hasNextPage": False}}
+            }
+        }
+
+    def search(self, variables: dict[str, Any]) -> dict[str, Any]:
+        """Answer a search of pull requests: is:open|merged|closed, author:X
+        and created:A..B, at most pm.SEARCH_LIMIT results per query."""
+        query = variables["q"]
+        self.calls.append(("SEARCH", query))
+        state = (
+            "OPEN"
+            if "is:open" in query
+            else "MERGED"
+            if "is:merged" in query
+            else "CLOSED"
+        )
+        author = re.search(r"author:(\S+)", query)
+        window = re.search(r"created:(\S+)\.\.(\S+)", query)
+        found = []
+        for name, nodes in self.repos.items():
+            if name in self.archived:
+                continue
+            for node in nodes:
+                login = node["author"]["login"]
+                if node["state"] != state:
+                    continue
+                # a bot is searched for as app/NAME, a person as NAME
+                wanted = f"app/{login}" if login in self.bots else login
+                if author and author[1] != wanted:
+                    continue
+                if window and not window[1] <= node["createdAt"] <= window[2]:
+                    continue
+                found.append(dict(node, repository={"name": name}))
+        start = int(variables["cursor"] or 0)
+        page = found[start : start + variables["first"]]
+        end = start + len(page)
+        more = end < min(len(found), pm.SEARCH_LIMIT)
+        return {
+            "search": {
+                "issueCount": len(found),
+                "pageInfo": {"hasNextPage": more, "endCursor": str(end)},
+                "nodes": page,
             }
         }
 
@@ -139,6 +199,10 @@ class IsolatedTestCase(unittest.TestCase):
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, self.old_cwd)
         pm.COLOR.stdout = pm.COLOR.stderr = False
+        # the tests capture output, so pin the terminal's encoding
+        for target in (mock.patch.object(pm, "unicode_ok", return_value=True),):
+            target.start()
+            self.addCleanup(target.stop)
         self.client = FakeClient()
         maker = mock.patch.object(pm, "make_client", return_value=self.client)
         maker.start()
@@ -401,7 +465,7 @@ class SyncTests(IsolatedTestCase):
 
     def test_failed_repository_exits_1_and_keeps_the_rest(self) -> None:
         self.client.fail = {"web"}
-        code, _, err = run_main("sync")
+        code, _, err = run_main("sync", "-r", ".")
         self.assertEqual(code, 1)
         self.assertIn("web: boom web", err)
         self.assertEqual(list(self.cache()["repos"]), ["api"])
@@ -443,7 +507,7 @@ class ListTests(IsolatedTestCase):
     def test_first_list_fills_the_cache(self) -> None:
         code, out, err = run_main("list", "-C", "never")
         self.assertEqual(code, 0, err)
-        self.assertIn("The cache has nothing for open", out)
+        self.assertIn("Nothing cached for me yet; collecting", out)
         self.assertIn("Filters: author=me, state=open", out)
         self.assertIn("First", out)
         self.assertNotIn("Second", out)  # bob's
@@ -454,11 +518,11 @@ class ListTests(IsolatedTestCase):
         self.assertIn("STATUS", header)
 
     def test_second_list_does_not_call_github(self) -> None:
-        run_main("list")
+        run_main("sync")
         self.client.calls.clear()
-        code, out, _ = run_main("list", "-A")
+        code, out, _ = run_main("list", "-A", "-x")
         self.assertEqual(code, 0)
-        self.assertEqual([c for c in self.client.calls if c[0] == "GRAPHQL"], [])
+        self.assertEqual(self.client.calls, [])
         self.assertIn("Second", out)
         self.assertIn("AUTHOR", out)
 
@@ -486,11 +550,58 @@ class ListTests(IsolatedTestCase):
         _, out, _ = run_main("list", "-o", "repo", "-R")
         self.assertLess(out.index("Third"), out.index("First"))
 
-    def test_warns_about_repos_not_scanned_for_the_state(self) -> None:
-        run_main("sync")
-        run_main("sync", "-s", "merged", "-r", "^api$")
-        _, _, err = run_main("list", "-s", "merged")
-        self.assertIn("were not scanned for merged", err)
+    def test_sort_arrow_and_url(self) -> None:
+        run_main("list")
+        _, out, _ = run_main("list", "-x", "-C", "never")
+        header = next(line for line in out.splitlines() if line.startswith("REPO"))
+        self.assertIn("REPO \u25b2", header)
+        self.assertTrue(header.rstrip().endswith("URL"))
+        self.assertIn("PR#", header)
+        self.assertIn("\u2500" * 20, out)
+        row = next(line for line in out.splitlines() if "First" in line)
+        self.assertTrue(row.endswith("https://github.com/org/r/pull/1"))
+        _, out, _ = run_main("list", "-x", "-R", "-o", "age", "-C", "never")
+        header = next(line for line in out.splitlines() if line.startswith("REPO"))
+        self.assertIn("AGE \u25bc", header)
+        self.assertNotIn("REPO \u25b2", header)
+
+    def test_url_is_colored_only_when_asked(self) -> None:
+        run_main("list")
+        url = "https://github.com/org/r/pull/1"
+        _, out, _ = run_main("list", "-x", "-C", "always")
+        self.assertIn(f"{pm.COLOR_LINK}{url}{pm.COLOR_RESET}", out)
+        _, out, _ = run_main("list", "-x", "-C", "never")
+        self.assertIn(url, out)
+        self.assertNotIn("\033[", out)
+
+    def test_ascii_fallback_when_the_terminal_cannot_show_unicode(self) -> None:
+        run_main("list")
+        with mock.patch.object(pm, "unicode_ok", return_value=False):
+            _, out, _ = run_main("list", "-x", "-C", "never")
+            _, desc, _ = run_main("list", "-x", "-R", "-C", "never")
+        self.assertIn("REPO ^", out)
+        self.assertIn("REPO v", desc)
+        self.assertIn("-" * 20, out)
+        self.assertTrue(out.isascii(), out)
+
+    def test_unicode_detection(self) -> None:
+        def stream(encoding: str | None) -> Any:
+            return mock.Mock(encoding=encoding)
+
+        self.assertTrue(REAL_UNICODE_OK(stream("utf-8")))
+        self.assertTrue(REAL_UNICODE_OK(stream("UTF-16")))
+        self.assertFalse(REAL_UNICODE_OK(stream("ascii")))
+        self.assertFalse(REAL_UNICODE_OK(stream("latin-1")))
+        self.assertFalse(REAL_UNICODE_OK(stream("no-such-encoding")))
+        with mock.patch.object(pm.locale, "getpreferredencoding", return_value="UTF-8"):
+            self.assertTrue(REAL_UNICODE_OK(stream(None)))  # the locale decides
+        with mock.patch.object(pm.locale, "getpreferredencoding", return_value="ascii"):
+            self.assertFalse(REAL_UNICODE_OK(stream(None)))
+
+    def test_sort_arrow_is_left_out_with_a_hidden_column(self) -> None:
+        run_main("list")
+        _, out, _ = run_main("list", "-x", "-o", "author", "-C", "never")
+        self.assertNotIn("\u25b2", out)  # the author column is hidden
 
     def test_no_results(self) -> None:
         run_main("list")
@@ -559,14 +670,14 @@ class MergeTests(IsolatedTestCase):
 
     def test_state_is_rechecked_before_merging(self) -> None:
         self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
-        code, out, _ = run_main("merge", "-y", "-d", "0", "-r", "^api$")
+        code, out, _ = run_main("merge", "-x", "-y", "-d", "0", "-r", "^api$")
         self.assertEqual(code, 0)
         self.assertIn("no longer approved and mergeable", out)
         self.assertEqual(self.merges(), [])
 
     def test_closed_in_the_meantime(self) -> None:
         self.client.repos["web"][0]["state"] = "CLOSED"
-        _, out, _ = run_main("merge", "-y", "-d", "0", "-r", "^web$")
+        _, out, _ = run_main("merge", "-x", "-y", "-d", "0", "-r", "^web$")
         self.assertIn("no longer open", out)
         self.assertEqual(self.merges(), [])
 
@@ -649,6 +760,280 @@ class LoggingTests(IsolatedTestCase):
         code, _, err = run_main("sync")
         self.assertEqual(code, 1)
         self.assertIn("Invalid PR_MANAGER_LOG_LEVEL", err)
+
+
+class UpdateModeTests(IsolatedTestCase):
+    """The --update modes: offline, lazy, quick and full."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [node(1, "Mine"), node(2, "Bobs", author={"login": "bob"})],
+            "web": [node(3, "Other bob", author={"login": "bob"})],
+            "docs": [node(4, "Docs")],
+        }
+        run_main("sync")  # everyone's open pull requests, and a first login
+        run_main("list")  # remembers who the token belongs to
+        self.client.calls.clear()
+
+    def calls(self, kind: str) -> list[str]:
+        return [name for k, name in self.client.calls if k == kind]
+
+    def test_conflicting_shortcuts_are_rejected(self) -> None:
+        for flags in (
+            ("-u", "-U"),
+            ("-x", "-u"),
+            ("--update", "lazy", "-U"),
+            ("-x", "-U"),
+        ):
+            code, _, err = run_main("list", *flags)
+            self.assertEqual(code, 2, flags)
+            self.assertIn("not allowed with argument", err)
+
+    def test_shortcuts_and_long_forms(self) -> None:
+        for flags, mode in (
+            (["-x"], "offline"),
+            (["--offline"], "offline"),
+            (["-u"], "quick"),
+            (["--quick-update"], "quick"),
+            (["-U"], "full"),
+            (["--full-update"], "full"),
+            (["--update", "quick"], "quick"),
+            ([], "lazy"),
+        ):
+            _, out, _ = (
+                run_main("config", "list", *flags)
+                if False
+                else run_main("list", *flags, "--show-config")
+            )
+            self.assertRegex(out, rf"PR_MANAGER_UPDATE\s+{mode}\s", flags)
+
+    def test_default_mode_from_the_environment(self) -> None:
+        os.environ["PR_MANAGER_UPDATE"] = "offline"
+        run_main("list")
+        self.assertEqual(self.client.calls, [])
+        run_main("list", "--update", "lazy")
+        self.assertTrue(self.calls("NUMBERS"))  # the command line wins
+
+    def test_invalid_mode(self) -> None:
+        self.assertEqual(run_main("list", "--update", "sometimes")[0], 2)
+        os.environ["PR_MANAGER_UPDATE"] = "sometimes"
+        code, _, err = run_main("list")
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid PR_MANAGER_UPDATE", err)
+
+    # offline
+
+    def test_offline_makes_no_calls_and_needs_no_token(self) -> None:
+        del os.environ["GITHUB_PAT"]
+        code, out, err = run_main("list", "-x")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Mine", out)
+        self.assertEqual(self.client.calls, [])
+
+    def test_offline_without_data_warns(self) -> None:
+        run_main("list", "-x", "-s", "merged")
+        _, _, err = run_main("list", "-x", "-s", "merged")
+        self.assertIn("The cache has nothing for merged yet", err)
+
+    # lazy
+
+    def test_lazy_refreshes_the_shown_pull_requests_by_number(self) -> None:
+        self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
+        _, out, _ = run_main("list")
+        self.assertIn("changes_requested", out)
+        self.assertEqual(self.calls("NUMBERS"), ["api", "docs"])
+        self.assertEqual(self.calls("GRAPHQL"), [])  # no repository scan
+
+    def test_lazy_applies_the_status_filter_to_fresh_data(self) -> None:
+        self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
+        _, out, _ = run_main("list", "-S", "approved")
+        self.assertNotIn("Mine", out)
+        self.assertIn("Docs", out)
+
+    def test_lazy_drops_a_pull_request_that_was_merged(self) -> None:
+        self.client.repos["docs"][0]["state"] = "MERGED"
+        _, out, _ = run_main("list")
+        self.assertNotIn("Docs", out)
+        _, out, _ = run_main("list", "-x")
+        self.assertNotIn("Docs", out)  # gone from the cache, not just hidden
+
+    def test_lazy_keeps_a_moved_pull_request_in_a_state_asked_for(self) -> None:
+        self.client.repos["docs"][0]["state"] = "MERGED"
+        _, out, _ = run_main("list", "-s", "open,merged")
+        self.assertRegex(out, r"docs\s+4\s+merged")
+
+    def test_lazy_does_not_find_new_pull_requests(self) -> None:
+        self.client.repos["api"].append(node(9, "Brand new"))
+        _, out, _ = run_main("list")
+        self.assertNotIn("Brand new", out)
+
+    def test_lazy_collects_the_first_time(self) -> None:
+        self.cache_file.unlink()
+        _, out, _ = run_main("list")
+        self.assertIn("Nothing cached for me yet; collecting", out)
+        self.assertIn("Mine", out)
+
+    def test_lazy_without_a_token_shows_the_cache_with_a_warning(self) -> None:
+        del os.environ["GITHUB_PAT"]
+        code, out, err = run_main("list")
+        self.assertEqual(code, 0)
+        self.assertIn("Mine", out)
+        self.assertIn("Could not update from GitHub: GitHub token not found", err)
+        self.assertIn("may be stale", err)
+        self.assertIn("Re-run the command to retry", err)
+
+    def test_lazy_when_github_fails_shows_the_cache_with_a_warning(self) -> None:
+        self.client.down = "GitHub is unreachable"
+        code, out, err = run_main("list")
+        self.assertEqual(code, 0)
+        self.assertIn("Mine", out)
+        self.assertIn("Could not update from GitHub: GitHub is unreachable", err)
+        self.assertIn("Showing cached data (updated", err)
+
+    def test_lazy_partial_failure_warns(self) -> None:
+        self.client.fail = {"docs"}
+        code, out, err = run_main("list")
+        self.assertEqual(code, 0)
+        self.assertIn("1 of 2 repositories could not be refreshed", err)
+        self.assertIn("Mine", out)
+
+    def test_unknown_owner_without_github_asks_for_a_login(self) -> None:
+        cache = self.cache()
+        cache["login"] = ""
+        self.cache_file.write_text(json.dumps(cache), encoding="utf-8")
+        del os.environ["GITHUB_PAT"]
+        code, _, err = run_main("list")
+        self.assertEqual(code, 1)
+        self.assertIn("pass -a LOGIN or -A", err)
+        code, out, _ = run_main("list", "-a", "bob", "-x")
+        self.assertEqual(code, 0)
+        self.assertIn("Bobs", out)
+
+    # quick
+
+    def test_quick_rescans_repositories_with_known_pull_requests(self) -> None:
+        self.client.repos["api"].append(node(9, "Brand new"))
+        self.client.repos["web"].append(node(10, "In another repo"))
+        _, out, _ = run_main("list", "-u")
+        self.assertIn("Brand new", out)
+        self.assertNotIn("In another repo", out)
+        self.assertEqual(sorted(self.calls("GRAPHQL")), ["api", "docs"])
+        # the others' pull requests of those repositories were collected too
+        _, out, _ = run_main("list", "-x", "-A")
+        self.assertIn("Bobs", out)
+
+    def test_quick_for_everyone_uses_repositories_with_any_pull_request(self) -> None:
+        self.client.repos["web"].append(
+            node(10, "Another of bob", author={"login": "bob"})
+        )
+        _, out, _ = run_main("list", "-u", "-A")
+        self.assertIn("Another of bob", out)
+        self.assertEqual(sorted(self.calls("GRAPHQL")), ["api", "docs", "web"])
+
+    def test_quick_respects_the_repository_filter(self) -> None:
+        run_main("list", "-u", "-r", "^docs$")
+        self.assertEqual(self.calls("GRAPHQL"), ["docs"])
+
+    def test_quick_without_known_pull_requests_points_to_full(self) -> None:
+        _, out, _ = run_main("list", "-u", "-a", "nobody")
+        self.assertIn("use -U", out)
+
+    # full
+
+    def test_full_for_one_author_searches_all_repositories(self) -> None:
+        self.client.repos["web"].append(node(10, "New in web"))
+        self.client.repos["docs"][0]["state"] = "CLOSED"
+        _, out, _ = run_main("list", "-U")
+        self.assertIn("New in web", out)
+        self.assertNotIn("Docs", out)  # no longer open
+        self.assertEqual(self.calls("GRAPHQL"), [])  # no repository scan
+        self.assertEqual(len(self.calls("SEARCH")), 1)
+        self.assertIn("author:me", self.calls("SEARCH")[0])
+
+    def test_full_keeps_the_pull_requests_of_other_authors(self) -> None:
+        run_main("list", "-U")
+        _, out, _ = run_main("list", "-x", "-A")
+        self.assertIn("Bobs", out)
+        self.assertIn("Other bob", out)
+
+    def test_full_for_a_bot_finds_it_by_its_app_name(self) -> None:
+        self.client.repos["api"].append(
+            node(11, "Bump", author={"login": "dependabot"})
+        )
+        _, out, _ = run_main("list", "-U", "-a", "dependabot")
+        self.assertIn("Bump", out)
+        self.assertTrue(any("author:app/dependabot" in q for q in self.calls("SEARCH")))
+
+    def test_full_splits_a_search_that_is_over_the_limit(self) -> None:
+        self.client.repos["api"] = [
+            node(n, f"PR {n}", createdAt=f"2021-0{n}-01T00:00:00Z") for n in range(1, 8)
+        ]
+        with mock.patch.object(pm, "SEARCH_LIMIT", 3):
+            _, out, _ = run_main("list", "-U")
+        for n in range(1, 8):
+            self.assertRegex(out, rf"PR {n}\s+https://")
+        self.assertGreater(len(self.calls("SEARCH")), 2)
+        self.assertTrue(any("created:" in q for q in self.calls("SEARCH")))
+
+    def test_full_for_everyone_scans_when_that_is_cheaper(self) -> None:
+        self.client.calls.clear()
+        # one query returns a single pull request: 4 calls to search, 3 to scan
+        with mock.patch.object(pm, "SEARCH_PAGE", 1):
+            run_main("list", "-U", "-A")
+        self.assertEqual(sorted(self.calls("GRAPHQL")), ["api", "docs", "web"])
+
+    def test_full_for_everyone_searches_when_that_is_cheaper(self) -> None:
+        for n in range(6):
+            self.client.repos[f"extra{n}"] = [
+                node(20 + n, f"Extra {n}", author={"login": "bob"})
+            ]
+        run_main("list", "-U", "-A")
+        self.assertEqual(self.calls("GRAPHQL"), [])
+        self.assertTrue(self.calls("SEARCH"))
+        _, out, _ = run_main("list", "-x", "-A")
+        self.assertIn("Extra 5", out)
+        self.assertIn("Bobs", out)
+
+    def test_full_with_repository_filters_scans(self) -> None:
+        for n in range(6):
+            self.client.repos[f"extra{n}"] = [node(20 + n, f"Extra {n}")]
+        run_main("list", "-U", "-A", "-r", "^extra[01]$")
+        self.assertEqual(sorted(self.calls("GRAPHQL")), ["extra0", "extra1"])
+
+    def test_failed_explicit_update_exits_1_after_showing_the_cache(self) -> None:
+        self.client.down = "GitHub is unreachable"
+        for flag in ("-u", "-U"):
+            code, out, err = run_main("list", flag)
+            self.assertEqual(code, 1, flag)
+            self.assertIn("Mine", out)
+            self.assertIn("Re-run the command to retry", err)
+
+    # merge
+
+    def test_merge_does_not_merge_after_a_failed_explicit_update(self) -> None:
+        self.client.down = "GitHub is unreachable"
+        code, _, err = run_main("merge", "-U", "-n")
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was merged", err)
+
+    def test_merge_dry_run_works_offline_without_a_token(self) -> None:
+        del os.environ["GITHUB_PAT"]
+        code, out, _ = run_main("merge", "-x", "-n")
+        self.assertEqual(code, 0)
+        self.assertIn("pull/1", out)
+
+    def test_merge_without_a_token_fails(self) -> None:
+        del os.environ["GITHUB_PAT"]
+        code, _, err = run_main("merge", "-x", "-y")
+        self.assertEqual(code, 1)
+        self.assertIn("GitHub token not found", err)
+
+    def test_merge_refreshes_candidates_first(self) -> None:
+        self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
+        _, out, _ = run_main("merge", "-n")
+        self.assertNotIn("pull/1", out)
+        self.assertIn("pull/4", out)
 
 
 class ClientTests(IsolatedTestCase):

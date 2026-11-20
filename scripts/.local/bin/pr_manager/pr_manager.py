@@ -23,6 +23,7 @@ import argparse
 import atexit
 import contextlib
 import json
+import locale
 import logging
 import os
 import re
@@ -36,7 +37,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -136,7 +137,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "1.2.0"
+__version__ = "2.1.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -165,6 +166,14 @@ REQUEST_TIMEOUT = 30
 # The cache is saved after this many scanned repositories (and at the end)
 SAVE_EVERY = 25
 CACHE_SCHEMA = 1
+# How much of the cache a list or merge run refreshes first (see --update)
+UPDATE_MODES = ("offline", "lazy", "quick", "full")
+# GitHub search returns at most this many results per query
+SEARCH_LIMIT = 1000
+SEARCH_PAGE = 100
+SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
+# Pull requests refreshed by number in one GraphQL query
+NUMBERS_CHUNK = 50
 DEFAULT_WORKERS = 20
 DEFAULT_DELAY = 120
 
@@ -197,6 +206,7 @@ COLOR_RED_BOLD = "\033[1;31m"
 COLOR_GREEN_BOLD = "\033[1;32m"
 COLOR_YELLOW_BOLD = "\033[1;33m"
 COLOR_BLUE_BOLD = "\033[1;34m"
+COLOR_LINK = "\033[34m"  # blue, for URLs
 
 
 @dataclass
@@ -216,6 +226,10 @@ class AppError(Exception):
     def __init__(self, message: str, code: int = 1) -> None:
         super().__init__(message)
         self.code = code
+
+
+class MissingTokenError(AppError):
+    """No GitHub token is configured (commands that can work from the cache go on)."""
 
 
 def resolve_color(mode: str) -> None:
@@ -309,6 +323,7 @@ SETTINGS = (
         "--log-level",
         LOG_LEVELS,
     ),
+    Setting("PR_MANAGER_UPDATE", "update", "choice", "lazy", "--update", UPDATE_MODES),
     Setting("PR_MANAGER_ORG", "org", "str", GITHUB_ORGANIZATION, "--org"),
     Setting("PR_MANAGER_CACHE_FILE", "cache_file", "str", "", "--cache-file"),
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
@@ -709,7 +724,7 @@ def get_github_token(
         return read_secret_file(config[GITHUB_TOKEN_FILE_ENV], label)
     if config.get(GITHUB_TOKEN_ENV):
         return config[GITHUB_TOKEN_ENV]
-    raise AppError(
+    raise MissingTokenError(
         "GitHub token not found. Provide it with -K/--token-file or -k/--token, "
         f"or set {GITHUB_TOKEN_FILE_ENV} or {GITHUB_TOKEN_ENV} in the "
         "environment or the config file."
@@ -734,6 +749,19 @@ PR_QUERY = (
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
     f"{PR_FIELDS} headRefName headRepository {{ nameWithOwner }} }} }} }}"
 )
+
+
+SEARCH_QUERY = (
+    "query($q: String!, $first: Int!, $cursor: String) { "
+    "search(query: $q, type: ISSUE, first: $first, after: $cursor) { "
+    "issueCount pageInfo { hasNextPage endCursor } "
+    f"nodes {{ ... on PullRequest {{ {PR_FIELDS} repository {{ name }} }} }} }} }}"
+)
+STATE_QUALIFIERS = {
+    "open": "is:open",
+    "merged": "is:merged",
+    "closed": "is:closed is:unmerged",
+}
 
 
 class Client:
@@ -929,6 +957,127 @@ def fetch_pull_request(
     return pr
 
 
+def fetch_prs_by_numbers(
+    client: Client, org: str, repo: str, numbers: Sequence[int]
+) -> dict[int, dict[str, Any] | None]:
+    """The current form of specific pull requests of a repository (None for
+    one that cannot be found), several per query using GraphQL aliases."""
+    fresh: dict[int, dict[str, Any] | None] = {}
+    for start in range(0, len(numbers), NUMBERS_CHUNK):
+        chunk = numbers[start : start + NUMBERS_CHUNK]
+        aliases = " ".join(
+            f"pr{n}: pullRequest(number: {n}) {{ {PR_FIELDS} }}" for n in chunk
+        )
+        query = (
+            "query($owner: String!, $name: String!) { "
+            f"repository(owner: $owner, name: $name) {{ {aliases} }} }}"
+        )
+        data = client.graphql(query, {"owner": org, "name": repo})
+        repository = data.get("repository") or {}
+        for n in chunk:
+            node = repository.get(f"pr{n}")
+            fresh[n] = normalize_pr(node) if node else None
+    return fresh
+
+
+def iso_z(moment: datetime) -> str:
+    """A UTC time as GitHub search expects it."""
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def search_query(
+    org: str,
+    author: str | None,
+    state: str,
+    window: tuple[datetime, datetime] | None = None,
+) -> str:
+    """The search text for the pull requests of an org in a state, optionally
+    of one author and created within a time window."""
+    parts = [f"org:{org}", "is:pr", STATE_QUALIFIERS[state]]
+    if author:
+        parts.append(f"author:{author}")
+    if window:
+        parts.append(f"created:{iso_z(window[0])}..{iso_z(window[1])}")
+    return " ".join(parts)
+
+
+def run_search(
+    client: Client, query: str, probe: bool = False, accept_over: bool = False
+) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
+    """
+    Run one search and collect its results as (repository, pull request).
+
+    Returns the number of matches and the results; the results are left empty
+    when only counting (`probe`) or when there are more matches than GitHub
+    returns for one query (unless `accept_over`), so the caller can split it.
+    """
+    found: list[tuple[str, dict[str, Any]]] = []
+    cursor: str | None = None
+    while True:
+        data = client.graphql(
+            SEARCH_QUERY,
+            {"q": query, "first": 1 if probe else SEARCH_PAGE, "cursor": cursor},
+        )
+        result = data.get("search") or {}
+        count = int(result.get("issueCount") or 0)
+        if probe or (count > SEARCH_LIMIT and not accept_over):
+            return count, []
+        for node in result.get("nodes") or []:
+            if node and node.get("number") is not None:
+                found.append((node["repository"]["name"], normalize_pr(node)))
+        info = result.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            return count, found
+        cursor = info.get("endCursor")
+
+
+def search_all(
+    client: Client, org: str, author: str | None, state: str
+) -> list[tuple[str, dict[str, Any]]]:
+    """
+    Every pull request of an org in a state (of one author, or of everyone).
+    A query that matches more than GitHub returns is split into halves by
+    creation time until every part fits.
+    """
+    found: list[tuple[str, dict[str, Any]]] = []
+
+    def visit(window: tuple[datetime, datetime] | None) -> None:
+        query = search_query(org, author, state, window)
+        count, items = run_search(client, query)
+        if count <= SEARCH_LIMIT:
+            found.extend(items)
+            return
+        start, end = window or (SEARCH_EPOCH, datetime.now(timezone.utc))  # noqa: UP017
+        seconds = (end - start).total_seconds()
+        if seconds < 2:  # noqa: PLR2004
+            warn(
+                f"{count} pull requests were created within one second; some are "
+                "missing"
+            )
+            found.extend(run_search(client, query, accept_over=True)[1])
+            return
+        middle = start + timedelta(seconds=int(seconds // 2))
+        visit((start, middle))
+        visit((middle + timedelta(seconds=1), end))
+
+    visit(None)
+    return found
+
+
+def search_author_prs(
+    client: Client, org: str, author: str, states: Sequence[str]
+) -> list[tuple[str, dict[str, Any]]]:
+    """The pull requests of one author in the given states; a bot is found
+    by its `app/` name when its plain login matches nothing."""
+    found: list[tuple[str, dict[str, Any]]] = []
+    for state in states:
+        items = search_all(client, org, author, state)
+        if not items and not author.startswith("app/"):
+            items = search_all(client, org, f"app/{author}", state)
+        found.extend(items)
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
@@ -950,7 +1099,14 @@ def now_iso() -> str:
 
 def empty_cache(org: str) -> dict[str, Any]:
     """A cache without repositories."""
-    return {"schema": CACHE_SCHEMA, "org": org, "updated_at": "", "repos": {}}
+    return {
+        "schema": CACHE_SCHEMA,
+        "org": org,
+        "updated_at": "",
+        "login": "",
+        "coverage": {},
+        "repos": {},
+    }
 
 
 def load_cache(path: Path, org: str) -> dict[str, Any]:
@@ -977,12 +1133,16 @@ def load_cache(path: Path, org: str) -> dict[str, Any]:
             f"Cache {path} is for {cache.get('org')}, not {org}; use another "
             f"--cache-file"
         )
+    cache.setdefault("login", "")
+    cache.setdefault("coverage", {})
     return cache
 
 
-def save_cache(path: Path, cache: dict[str, Any]) -> None:
-    """Write the cache atomically (parent directories are created)."""
-    cache["updated_at"] = now_iso()
+def save_cache(path: Path, cache: dict[str, Any], touch: bool = True) -> None:
+    """Write the cache atomically (parent directories are created); `touch`
+    records the time as the last update from GitHub."""
+    if touch:
+        cache["updated_at"] = now_iso()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
     tmp.write_text(json.dumps(cache, indent=1, sort_keys=True), encoding="utf-8")
@@ -1003,6 +1163,86 @@ def apply_scan(
     entry["prs"] = kept + prs
     entry["states"] = sorted(set(entry["states"]) | set(states))
     entry["scanned_at"] = now_iso()
+
+
+def mark_coverage(cache: dict[str, Any], who: str, states: Sequence[str]) -> None:
+    """Record that all pull requests of an author ('*' for everyone) in the
+    states were collected."""
+    covered = cache["coverage"].setdefault(who.lower(), {})
+    for state in states:
+        covered[state] = now_iso()
+
+
+def has_coverage(
+    cache: dict[str, Any], author: str | None, states: Sequence[str]
+) -> bool:
+    """Whether the cache holds the pull requests of the author (or of everyone
+    when None) in all the states: collected for them or for everyone, or
+    scanned in a repository for the states."""
+    covered = cache["coverage"]
+    owners = ["*"] + ([author.lower()] if author else [])
+    if all(any(s in covered.get(o, {}) for o in owners) for s in states):
+        return True
+    return any(set(states) <= set(e["states"]) for e in cache["repos"].values())
+
+
+def apply_search(
+    cache: dict[str, Any],
+    author: str | None,
+    states: Sequence[str],
+    found: Sequence[tuple[str, dict[str, Any]]],
+    repos: Sequence[str] = (),
+) -> None:
+    """
+    Store the result of searching the pull requests of an author (everyone
+    when None) in the states: the cached ones of that author in those states
+    are replaced, so one that left a state disappears from it. For everyone,
+    `repos` are marked as scanned for the states.
+    """
+    who = author.lower() if author else None
+    for entry in cache["repos"].values():
+        entry["prs"] = [
+            pr
+            for pr in entry["prs"]
+            if not (
+                pr["state"] in states and (who is None or pr["author"].lower() == who)
+            )
+        ]
+    for repo, pr in found:
+        cache["repos"].setdefault(repo, {"states": [], "prs": []})["prs"].append(pr)
+    mark_coverage(cache, author or "*", states)
+    if author is None:
+        for name in repos:
+            entry = cache["repos"].setdefault(name, {"states": [], "prs": []})
+            entry["states"] = sorted(set(entry["states"]) | set(states))
+            entry["scanned_at"] = now_iso()
+
+
+def apply_refresh(
+    cache: dict[str, Any],
+    repo: str,
+    fresh: dict[int, dict[str, Any] | None],
+    keep_states: Sequence[str],
+) -> None:
+    """
+    Replace cached pull requests by their current form. One that cannot be
+    found, or that moved to a state the cache does not track (neither a
+    requested state nor a scanned state of the repository), is dropped.
+    """
+    entry = cache["repos"].get(repo)
+    if not entry:
+        return
+    kept = []
+    for pr in entry["prs"]:
+        if pr["number"] not in fresh:
+            kept.append(pr)
+            continue
+        live = fresh[pr["number"]]
+        if live is None:
+            continue
+        if live["state"] in (pr["state"], *keep_states, *entry["states"]):
+            kept.append(live)
+    entry["prs"] = kept
 
 
 def remove_cached_pr(cache: dict[str, Any], repo: str, number: int) -> None:
@@ -1043,16 +1283,25 @@ def select_pull_requests(
     args: argparse.Namespace,
     states: Sequence[str],
     author: str | None,
+    volatile: bool = True,
 ) -> list[Row]:
     """
     The cached pull requests matching the filters, in this order: repository
     (-r, -e, -l), then state, author, title (-t, -T), status and mergeable.
+    Without `volatile` the status and mergeable filters are left out, to pick
+    the pull requests to refresh before those values are known to be current.
     """
     title_in = compile_pattern(args.title, args.ignore_case, "--title")
     title_out = compile_pattern(args.exclude_title, args.ignore_case, "--exclude-title")
-    status_ok = STATUS_FILTERS[args.status] if getattr(args, "status", None) else None
+    status_ok = (
+        STATUS_FILTERS[args.status]
+        if volatile and getattr(args, "status", None)
+        else None
+    )
     merge_ok = (
-        MERGEABLE_FILTERS[args.mergeable] if getattr(args, "mergeable", None) else None
+        MERGEABLE_FILTERS[args.mergeable]
+        if volatile and getattr(args, "mergeable", None)
+        else None
     )
     rows: list[Row] = []
     for repo in select_repositories(list(cache["repos"]), args):
@@ -1126,14 +1375,46 @@ MERGEABLE_COLORS = {
 STATE_COLORS = {"open": COLOR_GREEN, "merged": COLOR_BLUE, "closed": COLOR_RED}
 
 
-def render_table(rows: Sequence[Row], hidden: set[str], width: int) -> list[str]:
+# Table drawing: the sort arrows (ascending, descending) and the line under the
+# header, for terminals that can show them and as ASCII for the others
+SORT_ARROWS = {
+    True: {False: "\u25b2", True: "\u25bc"},
+    False: {False: "^", True: "v"},
+}
+RULES = {True: "\u2500", False: "-"}
+
+
+def unicode_ok(stream: Any = None) -> bool:
+    """Whether the stream's encoding (the locale's when it has none) can show
+    the table drawing characters."""
+    stream = stream or sys.stdout
+    encoding = getattr(stream, "encoding", None) or locale.getpreferredencoding(False)
+    try:
+        (SORT_ARROWS[True][False] + SORT_ARROWS[True][True] + RULES[True]).encode(
+            encoding
+        )
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+def render_table(
+    rows: Sequence[Row],
+    hidden: set[str],
+    width: int,
+    sort: str = "repo",
+    reverse: bool = False,
+    unicode: bool = True,
+) -> list[str]:
     """
-    A table of the rows; the TITLE column takes the width that is left.
-    Columns named in `hidden` are left out.
+    A table of the rows: the sorted column carries an arrow in its header
+    (up for ascending, down for descending), the TITLE column takes the width
+    that is left and the URL comes last. Columns named in `hidden` are left
+    out.
     """
     columns: list[tuple[str, Callable[[Row], str], dict[str, str] | None]] = [
         ("REPO", lambda r: r.repo, None),
-        ("PR", lambda r: f"#{r.pr['number']}", None),
+        ("PR#", lambda r: str(r.pr["number"]), None),
         ("AUTHOR", lambda r: r.pr["author"], None),
         ("STATE", lambda r: r.pr["state"], STATE_COLORS),
         ("STATUS", lambda r: r.pr["status"] or "none", STATUS_COLORS),
@@ -1141,24 +1422,31 @@ def render_table(rows: Sequence[Row], hidden: set[str], width: int) -> list[str]
         ("AGE", lambda r: format_age(r.pr["created_at"]), None),
     ]
     columns = [c for c in columns if c[0].lower() not in hidden]
+    arrow = SORT_ARROWS[unicode][reverse]
+    names = [
+        f"{name} {arrow}" if name.lower() == sort else name for name, _, _ in columns
+    ]
     cells = [
         [
-            get(r) + (" (draft)" if name == "PR" and r.pr["draft"] else "")
+            get(r) + (" (draft)" if name == "PR#" and r.pr["draft"] else "")
             for name, get, _ in columns
         ]
         for r in rows
     ]
     widths = [
-        max(len(name), *(len(row[i]) for row in cells))
-        for i, (name, _, _) in enumerate(columns)
+        max(len(names[i]), *(len(row[i]) for row in cells)) for i in range(len(columns))
     ]
-    fixed = sum(widths) + 2 * len(widths) + 2
-    title_width = max(width - fixed, 20)
-    lines = []
-    header = "  ".join(
-        f"{name:<{w}}" for (name, _, _), w in zip(columns, widths, strict=True)
-    )
-    lines.append(paint(f"{header}  TITLE", COLOR_BOLD))
+    url_width = max(len("URL"), *(len(r.pr["url"]) for r in rows))
+    fixed = sum(widths) + 2 * len(widths) + url_width + 2
+    longest = max(len("TITLE"), *(len(r.pr["title"]) for r in rows))
+    title_width = max(min(longest, width - fixed), 20)
+
+    header = "  ".join(f"{n:<{w}}" for n, w in zip(names, widths, strict=True))
+    header += f"  {'TITLE':<{title_width}}  URL"
+    lines = [
+        paint(header, COLOR_BOLD),
+        paint(RULES[unicode] * (len(header) - len("URL") + url_width), COLOR_DIM),
+    ]
     for row, cell in zip(rows, cells, strict=True):
         parts = []
         for (name, _, palette), w, text in zip(columns, widths, cell, strict=True):
@@ -1174,7 +1462,10 @@ def render_table(rows: Sequence[Row], hidden: set[str], width: int) -> list[str]
         title = row.pr["title"]
         if len(title) > title_width:
             title = title[: title_width - 3] + "..."
-        lines.append(f"{'  '.join(parts)}  {title}")
+        lines.append(
+            f"{'  '.join(parts)}  {title:<{title_width}}  "
+            f"{paint(row.pr['url'], COLOR_LINK)}"
+        )
     return lines
 
 
@@ -1189,50 +1480,21 @@ def terminal_progress(done: int, total: int, label: str) -> None:
         print(f"\r\033[K[{done}/{total}] {label}", end="", file=sys.stderr, flush=True)
 
 
-def sync_cache(
+def scan_repositories(
     client: Client,
     cache: dict[str, Any],
     cache_file: Path,
     args: argparse.Namespace,
+    scope: Sequence[str],
     states: Sequence[str],
-    new_only: bool,
-) -> int:
+) -> list[str]:
     """
-    Refresh the cache: prune repositories that were deleted or archived, then
-    scan the repositories in scope (all of them, or with `new_only` only those
-    not yet scanned for these states).
+    Scan repositories for their pull requests in the states, in parallel,
+    saving the cache as it goes.
 
     Returns:
-        The number of repositories that could not be scanned
+        The failures, one text per repository that could not be scanned
     """
-    print(f"{stamp()} Listing repositories of {args.org}")
-    repos = list_org_repositories(client, args.org)
-    active = [r["name"] for r in repos if not r["archived"]]
-    pruned = [name for name in list(cache["repos"]) if name not in active]
-    for name in pruned:
-        del cache["repos"][name]
-    if pruned:
-        print(
-            f"{stamp()} Removed {len(pruned)} deleted or archived repositories from "
-            f"the cache"
-        )
-
-    scope = select_repositories(active, args)
-    if new_only:
-        scope = [
-            n
-            for n in scope
-            if not set(states) <= set(cache["repos"].get(n, {}).get("states", []))
-        ]
-    if not scope:
-        print(f"{stamp()} Nothing to scan")
-        save_cache(cache_file, cache)
-        return 0
-    print(
-        f"{stamp()} Scanning {len(scope)} of {len(active)} repositories "
-        f"({', '.join(states)})"
-    )
-
     failures: list[str] = []
     done = 0
     try:
@@ -1259,76 +1521,296 @@ def sync_cache(
         save_cache(cache_file, cache)
     for failure in failures:
         print(f"{paint('Failed', COLOR_RED_BOLD)} {failure}", file=sys.stderr)
+    return failures
+
+
+def search_is_cheaper(
+    client: Client, org: str, states: Sequence[str], repositories: int
+) -> bool:
+    """Whether collecting everyone's pull requests by search needs fewer API
+    calls than scanning the repositories one by one."""
+    calls = 0
+    for state in states:
+        count = run_search(client, search_query(org, None, state), probe=True)[0]
+        calls += max(1, -(-count // SEARCH_PAGE)) + count // SEARCH_LIMIT
+    logging.info("Search needs about %s calls, scanning %s", calls, repositories)
+    return calls < repositories
+
+
+def sync_cache(
+    client: Client,
+    cache: dict[str, Any],
+    cache_file: Path,
+    args: argparse.Namespace,
+    states: Sequence[str],
+    new_only: bool,
+) -> list[str]:
+    """
+    Refresh the cache: prune repositories that were deleted or archived, then
+    collect the pull requests of the repositories in scope (all of them, or
+    with `new_only` only those not yet scanned for these states). All
+    repositories are collected by search when that needs fewer calls.
+
+    Returns:
+        The failures, one text per repository that could not be scanned
+    """
+    print(f"{stamp()} Listing repositories of {args.org}")
+    repos = list_org_repositories(client, args.org)
+    active = [r["name"] for r in repos if not r["archived"]]
+    pruned = [name for name in list(cache["repos"]) if name not in active]
+    for name in pruned:
+        del cache["repos"][name]
+    if pruned:
+        print(
+            f"{stamp()} Removed {len(pruned)} deleted or archived repositories from "
+            f"the cache"
+        )
+
+    scope = select_repositories(active, args)
+    if new_only:
+        scope = [
+            n
+            for n in scope
+            if not set(states) <= set(cache["repos"].get(n, {}).get("states", []))
+        ]
+    if not scope:
+        print(f"{stamp()} Nothing to scan")
+        save_cache(cache_file, cache)
+        return []
+
+    everything = not (new_only or args.repo or args.exclude_repo or args.limit)
+    if everything and search_is_cheaper(client, args.org, states, len(active)):
+        print(f"{stamp()} Searching all pull requests ({', '.join(states)})")
+        found = [item for s in states for item in search_all(client, args.org, None, s)]
+        apply_search(cache, None, states, found, active)
+        save_cache(cache_file, cache)
+        failures: list[str] = []
+    else:
+        print(
+            f"{stamp()} Scanning {len(scope)} of {len(active)} repositories "
+            f"({', '.join(states)})"
+        )
+        failures = scan_repositories(client, cache, cache_file, args, scope, states)
     total_prs = sum(len(e["prs"]) for e in cache["repos"].values())
     print(
-        f"{stamp()} Scanned {len(scope) - len(failures)} repositories, "
+        f"{stamp()} Collected {len(scope) - len(failures)} repositories, "
         f"{total_prs} pull requests cached in {cache_file}"
     )
-    return len(failures)
+    return failures
 
 
 @dataclass
 class Context:
     """What the commands that talk to GitHub share."""
 
-    client: Client
+    client: Client | None
     cache: dict[str, Any]
     cache_file: Path
+    problem: str = ""  # why GitHub could not be used or the update failed
 
 
-def open_context(args: argparse.Namespace) -> Context:
-    """Create the client and load the cache."""
-    token = get_github_token(args.token, args.token_file, args.config_values)
+def open_context(args: argparse.Namespace, mode: str, live: bool = False) -> Context:
+    """
+    Load the cache and create the client the update mode needs. Without a
+    token, the lazy mode goes on from the cache (the problem is kept to be
+    reported); the others fail. `live` asks for a client in every mode.
+    """
     cache_file = cache_file_path(args.cache_file, args.org)
-    return Context(make_client(token), load_cache(cache_file, args.org), cache_file)
+    ctx = Context(None, load_cache(cache_file, args.org), cache_file)
+    if mode == "offline" and not live:
+        return ctx
+    try:
+        token = get_github_token(args.token, args.token_file, args.config_values)
+    except MissingTokenError as exc:
+        if mode == "lazy" and not live:
+            ctx.problem = str(exc)
+            return ctx
+        raise
+    ctx.client = make_client(token)
+    return ctx
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
     """Refresh the cache from GitHub."""
     states = parse_states(args.state)
-    ctx = open_context(args)
+    ctx = open_context(args, "full")
+    assert ctx.client is not None
     failed = sync_cache(
         ctx.client, ctx.cache, ctx.cache_file, args, states, args.new_only
     )
     return 1 if failed else 0
 
 
+def resolve_author(args: argparse.Namespace, ctx: Context) -> str | None:
+    """
+    The author to select: None for everyone (-A), the -a login, or the owner
+    of the token. The owner's login is remembered in the cache, so it is
+    known without GitHub too.
+
+    Raises:
+        AppError: If the owner is needed but cannot be found out
+    """
+    if args.all_authors:
+        return None
+    if args.author and args.author != "@me":
+        return str(args.author)
+    if ctx.client is not None:
+        try:
+            login = ctx.client.login()
+        except AppError as exc:
+            ctx.problem = str(exc)
+        else:
+            if ctx.cache.get("login") != login:
+                ctx.cache["login"] = login
+                save_cache(ctx.cache_file, ctx.cache, touch=False)
+            return login
+    cached = str(ctx.cache.get("login") or "")
+    if cached:
+        return cached
+    reason = f" ({ctx.problem})" if ctx.problem else ""
+    raise AppError(
+        f"Cannot tell whose pull requests to show without GitHub{reason}; "
+        "pass -a LOGIN or -A"
+    )
+
+
+def update_cache(
+    args: argparse.Namespace,
+    ctx: Context,
+    mode: str,
+    states: Sequence[str],
+    author: str | None,
+) -> None:
+    """
+    Update the cache from GitHub as the mode says (lazy: refresh the pull
+    requests that would be shown; quick: rescan the repositories that have
+    known pull requests of the author, finding new ones; full: collect the
+    author's pull requests in every repository), recording a problem in `ctx`.
+
+    Raises:
+        AppError: On an API failure that stops the update
+    """
+    client = ctx.client
+    assert client is not None
+    who = author or "everyone"
+    if mode == "lazy" and has_coverage(ctx.cache, author, states):
+        rows = select_pull_requests(ctx.cache, args, states, author, volatile=False)
+        refresh_pull_requests(client, ctx, args, rows, states)
+        return
+    if mode == "lazy":
+        print(f"{stamp()} Nothing cached for {who} yet; collecting")
+        mode = "full"
+    if mode == "quick":
+        names = [
+            name
+            for name in select_repositories(list(ctx.cache["repos"]), args)
+            if any(
+                pr["state"] in states
+                and (author is None or pr["author"].lower() == author.lower())
+                for pr in ctx.cache["repos"][name]["prs"]
+            )
+        ]
+        if not names:
+            print(
+                f"{stamp()} No repository has known pull requests of {who}; "
+                "use -U to look in every repository"
+            )
+            return
+        print(
+            f"{stamp()} Rescanning {len(names)} repositories with pull "
+            f"requests of {who}"
+        )
+        failures = scan_repositories(
+            client, ctx.cache, ctx.cache_file, args, names, states
+        )
+    elif author is None:
+        failures = sync_cache(client, ctx.cache, ctx.cache_file, args, states, False)
+    else:
+        print(f"{stamp()} Searching pull requests of {author} ({', '.join(states)})")
+        found = search_author_prs(client, args.org, author, states)
+        apply_search(ctx.cache, author, states, found)
+        save_cache(ctx.cache_file, ctx.cache)
+        print(f"{stamp()} Found {len(found)} pull requests of {author}")
+        failures = []
+    if failures:
+        ctx.problem = f"{len(failures)} repositories could not be scanned"
+
+
+def refresh_pull_requests(
+    client: Client,
+    ctx: Context,
+    args: argparse.Namespace,
+    rows: Sequence[Row],
+    states: Sequence[str],
+) -> None:
+    """Refresh the given pull requests by number, one query per repository."""
+    by_repo: dict[str, list[int]] = {}
+    for row in rows:
+        by_repo.setdefault(row.repo, []).append(row.pr["number"])
+    if not by_repo:
+        return
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(args.workers, 1)) as pool:
+        futures = {
+            pool.submit(fetch_prs_by_numbers, client, args.org, repo, numbers): repo
+            for repo, numbers in by_repo.items()
+        }
+        for future in as_completed(futures):
+            repo = futures[future]
+            try:
+                apply_refresh(ctx.cache, repo, future.result(), states)
+            except AppError as exc:
+                failures.append(f"{repo}: {exc}")
+    save_cache(ctx.cache_file, ctx.cache)
+    if failures:
+        for failure in failures:
+            print(f"{paint('Failed', COLOR_RED_BOLD)} {failure}", file=sys.stderr)
+        ctx.problem = (
+            f"{len(failures)} of {len(by_repo)} repositories could not be refreshed"
+        )
+
+
 def prepare_rows(
-    args: argparse.Namespace, ctx: Context, states: list[str]
+    args: argparse.Namespace, ctx: Context, states: list[str], mode: str
 ) -> tuple[list[Row], str | None]:
     """
-    Bring the cache up to date as asked (-u, or when it has nothing for the
-    states) and select the pull requests of the author and filters.
+    Update the cache as the mode says and select the pull requests of the
+    author and filters. When GitHub cannot be used, the problem is kept in
+    `ctx` and the cached data is selected.
     """
-    covered = [
-        e for e in ctx.cache["repos"].values() if set(states) <= set(e["states"])
-    ]
-    if args.update or not covered:
-        if not args.update:
-            print(f"{stamp()} The cache has nothing for {', '.join(states)}; scanning")
-        if sync_cache(
-            ctx.client, ctx.cache, ctx.cache_file, args, states, new_only=False
-        ):
-            warn("Some repositories could not be scanned; the result may be incomplete")
-    else:
-        missing = len(ctx.cache["repos"]) - len(covered)
-        if missing:
-            warn(
-                f"{missing} cached repositories were not scanned for "
-                f"{', '.join(states)}; "
-                f"run '{PROG} sync -s {','.join(states)}' (or use -u)"
-            )
-    author = None if args.all_authors else (args.author or ctx.client.login())
-    if author == "@me":
-        author = ctx.client.login()
+    author = resolve_author(args, ctx)
+    if mode != "offline" and ctx.client is not None and not ctx.problem:
+        try:
+            update_cache(args, ctx, mode, states, author)
+        except AppError as exc:
+            ctx.problem = str(exc)
+    elif mode == "offline" and not has_coverage(ctx.cache, author, states):
+        warn(
+            f"The cache has nothing for {', '.join(states)} yet; run without "
+            f"--offline (or '{PROG} sync')"
+        )
     return select_pull_requests(ctx.cache, args, states, author), author
+
+
+def report_problem(ctx: Context) -> None:
+    """Warn that the data shown may be stale because the update failed."""
+    if not ctx.problem:
+        return
+    updated = ctx.cache.get("updated_at") or ""
+    age = f"updated {format_age(updated)} ago" if updated else "never updated"
+    warn(
+        f"Could not update from GitHub: {ctx.problem}. Showing cached data "
+        f"({age}); it may be stale. Re-run the command to retry."
+    )
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     """List the cached pull requests that match the filters."""
     states = parse_states(args.state)
-    ctx = open_context(args)
-    rows, author = prepare_rows(args, ctx, states)
+    ctx = open_context(args, args.update)
+    rows, author = prepare_rows(args, ctx, states, args.update)
+    report_problem(ctx)
+    failed = int(bool(ctx.problem) and args.update in ("quick", "full"))
     rows = sort_rows(rows, args.sort, args.reverse)
 
     # Columns whose value the filters fix are left out and named instead
@@ -1351,19 +1833,23 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(paint(f"Filters: {', '.join(fixed)}", COLOR_DIM))
     if not rows:
         print("No pull requests found")
-        return 0
+        return failed
     width = shutil.get_terminal_size((120, 24)).columns
-    for line in render_table(rows, hidden, width):
+    for line in render_table(
+        rows, hidden, width, args.sort, args.reverse, unicode_ok()
+    ):
         print(line)
     repos = len({r.repo for r in rows})
+    updated = ctx.cache.get("updated_at") or ""
+    age = f" (cache updated {format_age(updated)} ago)" if updated else ""
     print(
         paint(
             f"\n{len(rows)} pull request(s) in {repos} "
-            f"repositor{'y' if repos == 1 else 'ies'}",
+            f"repositor{'y' if repos == 1 else 'ies'}{age}",
             COLOR_DIM,
         )
     )
-    return 0
+    return failed
 
 
 def confirm(question: str, args: argparse.Namespace) -> bool:
@@ -1391,11 +1877,13 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
     Returns:
         True if it was merged
     """
+    client = ctx.client
+    assert client is not None
     pr = row.pr
     label = f"{row.repo}#{pr['number']}"
     print(f"\n{stamp()} {paint(label, COLOR_BLUE_BOLD)}  {position}  {pr['title']}")
     print(f"  {pr['url']}")
-    live = fetch_pull_request(ctx.client, args.org, row.repo, pr["number"])
+    live = fetch_pull_request(client, args.org, row.repo, pr["number"])
     if live is None or live["state"] != "open":
         print(f"{stamp()} {paint('Skipped', COLOR_YELLOW)}: no longer open")
         remove_cached_pr(ctx.cache, row.repo, pr["number"])
@@ -1413,7 +1901,7 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
         return False
     path = f"repos/{args.org}/{row.repo}/pulls/{pr['number']}"
     try:
-        ctx.client.rest("PUT", f"{path}/merge", json={"merge_method": "merge"})
+        client.rest("PUT", f"{path}/merge", json={"merge_method": "merge"})
     except AppError as exc:
         print(f"{stamp()} {paint('Failed', COLOR_RED_BOLD)}: {exc}", file=sys.stderr)
         return False
@@ -1424,7 +1912,7 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
         and live["head_repo"].lower() == f"{args.org}/{row.repo}".lower()
     ):
         try:
-            ctx.client.rest(
+            client.rest(
                 "DELETE",
                 f"repos/{args.org}/{row.repo}/git/refs/heads/{live['head_ref']}",
             )
@@ -1435,10 +1923,13 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
 
 def cmd_merge(args: argparse.Namespace) -> int:
     """Merge the approved and mergeable open pull requests that match."""
-    ctx = open_context(args)
+    ctx = open_context(args, args.update, live=not args.dry_run)
     args.status = "approved"
     args.mergeable = "mergeable"
-    rows, author = prepare_rows(args, ctx, ["open"])
+    rows, author = prepare_rows(args, ctx, ["open"], args.update)
+    report_problem(ctx)
+    if ctx.problem and args.update in ("quick", "full"):
+        raise AppError("The update you asked for failed; nothing was merged")
     rows = [r for r in sort_rows(rows, "repo", False) if not r.pr["draft"]]
     who = "all authors" if author is None else author
     print(f"Approved and mergeable open pull requests of {who}: {len(rows)}")
@@ -1755,15 +2246,39 @@ def add_filter_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pull requests of every author",
     )
-    group.add_argument(
-        "-u",
+    updating = parser.add_argument_group("Updating the cache")
+    modes = updating.add_mutually_exclusive_group()
+    modes.add_argument(
         "--update",
-        action="store_true",
+        dest="update",
+        choices=UPDATE_MODES,
+        default=None,
+        metavar="MODE",
         help=(
-            "Refresh the repositories in scope from GitHub first (also finds new pull "
-            "requests)"
+            "What to refresh from GitHub first: offline (nothing), lazy (the "
+            "pull requests shown; falls back to the cache with a warning), "
+            "quick (also finds new ones in the repositories already known for "
+            "the author) or full (finds them in every repository; for -A the "
+            "same as sync). env: PR_MANAGER_UPDATE, default: lazy"
         ),
     )
+    for flags, mode, text in (
+        (
+            ("-x", "--offline"),
+            "offline",
+            "Same as --update offline: use the cache only",
+        ),
+        (("-u", "--quick-update"), "quick", "Same as --update quick"),
+        (("-U", "--full-update"), "full", "Same as --update full"),
+    ):
+        modes.add_argument(
+            *flags,
+            dest="update",
+            action="store_const",
+            const=mode,
+            default=None,
+            help=text,
+        )
 
 
 def add_state_argument(parser: argparse.ArgumentParser, default_text: str) -> None:
@@ -1889,7 +2404,9 @@ def build_parser(
             "   # your open pull requests",
             "-A -S approved -m mergeable   # everyone's pull requests ready to merge",
             "-s open,merged -A -o age   # newest first, open and merged",
-            "-u -r 'api|service' -i   # refresh these repositories first",
+            "-x   # cache only, no API calls",
+            "-u   # also find new ones in repositories already known",
+            "-U   # also find new ones in every repository",
         ),
     )
     add_filter_arguments(listing)
