@@ -1,0 +1,634 @@
+"""
+Tests for pr_manager.py: argument handling, settings, filters, the cache and
+the commands, against a fake GitHub client (no network).
+
+Run: cd tools && .venv/bin/python -I -m unittest discover -s tests
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parent.parent / "pr_manager.py"
+
+
+def load_module() -> Any:
+    """Import the script by path (its file name is not a valid module name)."""
+    spec = importlib.util.spec_from_file_location("pr_manager", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["pr_manager"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pm = load_module()
+
+
+def node(number: int, title: str = "Fix", **fields: Any) -> dict[str, Any]:
+    """A GraphQL pull request node."""
+    base: dict[str, Any] = {
+        "number": number,
+        "title": title,
+        "url": f"https://github.com/org/r/pull/{number}",
+        "state": "OPEN",
+        "reviewDecision": "APPROVED",
+        "mergeable": "MERGEABLE",
+        "isDraft": False,
+        "createdAt": "2020-01-01T00:00:00Z",
+        "author": {"login": "me"},
+    }
+    base.update(fields)
+    return base
+
+
+class FakeClient:
+    """Stands in for pm.Client: serves repositories and pull requests from
+    memory and records what it was asked to do."""
+
+    def __init__(self) -> None:
+        self.repos: dict[str, list[dict[str, Any]]] = {}
+        self.archived: set[str] = set()
+        self.fail: set[str] = set()
+        self.calls: list[tuple[str, str]] = []
+        self.merge_error = ""
+
+    def login(self) -> str:
+        return "me"
+
+    def rest(self, method: str, path: str, **kwargs: Any) -> Any:
+        self.calls.append((method, path))
+        if method == "GET" and path.endswith("/repos"):
+            if kwargs["params"]["page"] > 1:
+                return []
+            return [{"name": n, "archived": n in self.archived} for n in self.repos]
+        if method == "PUT" and self.merge_error:
+            raise pm.AppError(self.merge_error)
+        return {}
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        name = variables["name"]
+        self.calls.append(("GRAPHQL", name))
+        if name in self.fail:
+            raise pm.AppError(f"boom {name}")
+        nodes = self.repos[name]
+        if "pullRequest(number" in query:
+            found = [n for n in nodes if n["number"] == variables["number"]]
+            pr = dict(
+                found[0],
+                headRefName="topic",
+                headRepository={"nameWithOwner": f"example-org/{name}"},
+            )
+            return {"repository": {"pullRequest": pr if found else None}}
+        wanted = set(variables["states"])
+        chosen = [n for n in nodes if n["state"] in wanted]
+        return {
+            "repository": {
+                "pullRequests": {"nodes": chosen, "pageInfo": {"hasNextPage": False}}
+            }
+        }
+
+
+def run_main(*argv: str) -> tuple[int, str, str]:
+    """Call main() and return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = pm.main(list(argv))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    return code, out.getvalue(), err.getvalue()
+
+
+class IsolatedTestCase(unittest.TestCase):
+    """A scratch directory as cwd and HOME, a clean environment and a fake
+    GitHub client."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="pr_manager_test_")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("PR_MANAGER_")
+            and key not in ("NO_COLOR", "GITHUB_PAT")
+        }
+        env.update(
+            HOME=str(self.tmp / "home"),
+            XDG_CONFIG_HOME=str(self.tmp / "config"),
+            XDG_CACHE_HOME=str(self.tmp / "cache"),
+            GITHUB_PAT="token-for-tests",
+        )
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.old_cwd = Path.cwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, self.old_cwd)
+        pm.COLOR.stdout = pm.COLOR.stderr = False
+        self.client = FakeClient()
+        maker = mock.patch.object(pm, "make_client", return_value=self.client)
+        maker.start()
+        self.addCleanup(maker.stop)
+        self.cache_file = self.tmp / "cache" / "pr-manager" / "example-org.json"
+
+    def cache(self) -> dict[str, Any]:
+        data: dict[str, Any] = json.loads(self.cache_file.read_text(encoding="utf-8"))
+        return data
+
+
+class CommandLineTests(IsolatedTestCase):
+    def test_version_command_ignores_the_rest(self) -> None:
+        code, out, _ = run_main("version", "--bogus")
+        self.assertEqual((code, out), (0, f"pr-manager {pm.__version__}\n"))
+
+    def test_version_option_on_a_command(self) -> None:
+        code, out, _ = run_main("list", "--version")
+        self.assertEqual((code, out), (0, f"pr-manager {pm.__version__}\n"))
+
+    def test_help_command(self) -> None:
+        code, out, _ = run_main("help")
+        self.assertEqual(code, 0)
+        self.assertIn("sync", out)
+        self.assertIn("merge", out)
+
+    def test_short_equals_is_rejected(self) -> None:
+        code, _, err = run_main("list", "-r=api")
+        self.assertEqual(code, 2)
+        self.assertIn("'-r=...' is not supported", err)
+
+    def test_abbreviations_are_rejected(self) -> None:
+        code, _, err = run_main("list", "--exclude-r", "x")
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments", err)
+
+    def test_command_is_required(self) -> None:
+        self.assertEqual(run_main()[0], 2)
+
+    def test_conflicting_authors(self) -> None:
+        self.assertEqual(run_main("list", "-a", "x", "-A")[0], 2)
+
+    def test_help_colors_with_always(self) -> None:
+        # argparse colors help only on 3.14+; the command must not fail anyway
+        code, _, _ = run_main("help", "-C", "always")
+        self.assertEqual(code, 0)
+
+
+class ParsingTests(IsolatedTestCase):
+    def test_states(self) -> None:
+        self.assertEqual(pm.parse_states(None), ["open"])
+        self.assertEqual(pm.parse_states(["o,c"]), ["open", "closed"])
+        self.assertEqual(pm.parse_states(["merged", "m", "open"]), ["merged", "open"])
+        self.assertEqual(pm.parse_states(["open", "all"]), ["open", "closed", "merged"])
+        with self.assertRaises(pm.AppError):
+            pm.parse_states(["bogus"])
+
+    def test_limit(self) -> None:
+        self.assertEqual(pm.parse_limit(None), (0, None))
+        self.assertEqual(pm.parse_limit("5"), (0, 5))
+        self.assertEqual(pm.parse_limit("2:5"), (2, 5))
+        self.assertEqual(pm.parse_limit(":3"), (0, 3))
+        for bad in ("x", "5:2", "-1"):
+            with self.assertRaises(pm.AppError):
+                pm.parse_limit(bad)
+
+    def test_age(self) -> None:
+        self.assertEqual(pm.format_age(""), "?")
+        self.assertTrue(pm.format_age("2020-01-01T00:00:00Z").endswith("mo"))
+
+
+class ConfigTests(IsolatedTestCase):
+    def write_config(self, text: str) -> Path:
+        path = self.tmp / "config" / "pr-manager" / "pr-manager.conf"
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_precedence(self) -> None:
+        self.write_config("PR_MANAGER_WORKERS=3\nPR_MANAGER_DELAY=7\n")
+        os.environ["PR_MANAGER_WORKERS"] = "4"
+        code, out, _ = run_main("config", "-w", "5")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"PR_MANAGER_WORKERS\s+5\s+command line")
+        code, out, _ = run_main("config")
+        self.assertRegex(out, r"PR_MANAGER_WORKERS\s+4\s+environment")
+        del os.environ["PR_MANAGER_WORKERS"]
+        code, out, _ = run_main("config")
+        self.assertRegex(
+            out, r"PR_MANAGER_WORKERS\s+3\s+config file \(pr-manager.conf:1\)"
+        )
+
+    def test_token_is_never_shown(self) -> None:
+        code, out, _ = run_main("config")
+        self.assertEqual(code, 0)
+        self.assertIn("environment (GITHUB_PAT)", out)
+        self.assertNotIn("token-for-tests", out)
+
+    def test_show_config_on_a_command_line(self) -> None:
+        code, out, _ = run_main("merge", "-d", "9", "--show-config")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"PR_MANAGER_DELAY\s+9\s+command line")
+        self.assertEqual(self.client.calls, [])
+
+    def test_unknown_key_warns_and_bad_value_fails(self) -> None:
+        self.write_config("BOGUS=1\nPR_MANAGER_WORKERS=many\n")
+        code, _, err = run_main("list")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown key BOGUS", err)
+        self.assertIn("not a number", err)
+
+    def test_explicit_config_must_exist(self) -> None:
+        code, _, err = run_main("list", "-c", str(self.tmp / "missing"))
+        self.assertEqual(code, 1)
+        self.assertIn("Config file not found", err)
+
+    def test_token_sources(self) -> None:
+        self.assertEqual(pm.get_github_token(), "token-for-tests")
+        token_file = self.tmp / "token"
+        token_file.write_text("from-file\n", encoding="utf-8")
+        self.assertEqual(pm.get_github_token(None, str(token_file)), "from-file")
+        os.environ["FILE__GITHUB_PAT"] = str(token_file)
+        self.assertEqual(pm.get_github_token(), "from-file")
+        del os.environ["FILE__GITHUB_PAT"], os.environ["GITHUB_PAT"]
+        self.assertEqual(pm.get_github_token(config={"GITHUB_PAT": "cfg"}), "cfg")
+        with self.assertRaises(pm.AppError):
+            pm.get_github_token()
+
+
+class FilterTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        pr = pm.normalize_pr
+        self.data = pm.empty_cache("o")
+        self.data["repos"] = {
+            "api": {"states": ["open"], "prs": [
+                pr(node(1, "OT-1 add thing")),
+                pr(node(2, "WIP draft", reviewDecision="REVIEW_REQUIRED",
+                       author={"login": "bob"})),
+            ]},
+            "legacy": {"states": ["open"], "prs": [
+                pr(node(3, "Bump", mergeable="CONFLICTING", reviewDecision=None)),
+                pr(node(4, "Done", state="MERGED")),
+            ]},
+        }  # fmt: skip
+
+    def select(self, **overrides: Any) -> list[tuple[str, int]]:
+        args = argparse.Namespace(
+            repo=None, exclude_repo=None, limit=None, ignore_case=False, title=None,
+            exclude_title=None, status=None, mergeable=None,
+        )  # fmt: skip
+        states = overrides.pop("states", ["open"])
+        author = overrides.pop("author", None)
+        vars(args).update(overrides)
+        rows = pm.select_pull_requests(self.data, args, states, author)
+        return [(r.repo, r.pr["number"]) for r in rows]
+
+    def test_state_and_author(self) -> None:
+        self.assertEqual(self.select(), [("api", 1), ("api", 2), ("legacy", 3)])
+        self.assertEqual(self.select(author="ME"), [("api", 1), ("legacy", 3)])
+        self.assertEqual(self.select(states=["merged"]), [("legacy", 4)])
+
+    def test_repo_and_title(self) -> None:
+        self.assertEqual(self.select(repo="^api$"), [("api", 1), ("api", 2)])
+        self.assertEqual(self.select(exclude_repo="api"), [("legacy", 3)])
+        self.assertEqual(self.select(title="^OT-"), [("api", 1)])
+        self.assertEqual(
+            self.select(exclude_title="wip", ignore_case=True),
+            [("api", 1), ("legacy", 3)],
+        )
+        self.assertEqual(self.select(limit="1"), [("api", 1), ("api", 2)])
+
+    def test_status_and_mergeable(self) -> None:
+        self.assertEqual(self.select(status="approved"), [("api", 1)])
+        self.assertEqual(self.select(status="pending"), [("api", 2)])
+        self.assertEqual(self.select(status="none"), [("legacy", 3)])
+        self.assertEqual(
+            self.select(status="not-approved"), [("api", 2), ("legacy", 3)]
+        )
+        self.assertEqual(self.select(mergeable="conflicting"), [("legacy", 3)])
+        self.assertEqual(self.select(mergeable="not-mergeable"), [("legacy", 3)])
+
+    def test_invalid_pattern(self) -> None:
+        with self.assertRaises(pm.AppError):
+            self.select(repo="(")
+
+
+class SyncTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [node(1), node(2, state="MERGED")],
+            "web": [node(3, author={"login": "bob"})],
+            "old": [node(4)],
+        }
+        self.client.archived = {"old"}
+
+    def test_sync_scans_and_prunes_archived(self) -> None:
+        code, out, err = run_main("sync", "-C", "never")
+        self.assertEqual(code, 0, err)
+        cache = self.cache()
+        self.assertEqual(sorted(cache["repos"]), ["api", "web"])
+        self.assertEqual([p["number"] for p in cache["repos"]["api"]["prs"]], [1])
+        self.assertIn("2 pull requests cached", out)
+
+    def test_sync_states_keep_other_states(self) -> None:
+        run_main("sync")
+        run_main("sync", "-s", "merged", "-r", "^api$")
+        prs = self.cache()["repos"]["api"]
+        self.assertEqual(sorted(p["number"] for p in prs["prs"]), [1, 2])
+        self.assertEqual(prs["states"], ["merged", "open"])
+
+    def test_pr_leaving_the_state_disappears(self) -> None:
+        run_main("sync")
+        self.client.repos["api"] = []
+        run_main("sync")
+        self.assertEqual(self.cache()["repos"]["api"]["prs"], [])
+
+    def test_new_only_skips_scanned(self) -> None:
+        run_main("sync", "-r", "^api$")
+        self.client.calls.clear()
+        run_main("sync", "-N")
+        scanned = [name for kind, name in self.client.calls if kind == "GRAPHQL"]
+        self.assertEqual(scanned, ["web"])
+
+    def test_failed_repository_exits_1_and_keeps_the_rest(self) -> None:
+        self.client.fail = {"web"}
+        code, _, err = run_main("sync")
+        self.assertEqual(code, 1)
+        self.assertIn("web: boom web", err)
+        self.assertEqual(list(self.cache()["repos"]), ["api"])
+
+    def test_cache_file_option_and_dir_creation(self) -> None:
+        target = self.tmp / "deep" / "dir" / "c.json"
+        code, _, err = run_main("sync", "-D", str(target))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(target.is_file())
+
+    def test_cache_of_another_org_is_refused(self) -> None:
+        run_main("sync")
+        code, _, err = run_main("sync", "-O", "Other", "-D", str(self.cache_file))
+        self.assertEqual(code, 1)
+        self.assertIn("is for example-org, not Other", err)
+
+    def test_missing_token(self) -> None:
+        del os.environ["GITHUB_PAT"]
+        code, _, err = run_main("sync")
+        self.assertEqual(code, 1)
+        self.assertIn("GitHub token not found", err)
+
+
+class ListTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [node(1, "First"), node(2, "Second", author={"login": "bob"})],
+            "web": [
+                node(
+                    3,
+                    "Third",
+                    reviewDecision="REVIEW_REQUIRED",
+                    mergeable="CONFLICTING",
+                )
+            ],
+        }
+
+    def test_first_list_fills_the_cache(self) -> None:
+        code, out, err = run_main("list", "-C", "never")
+        self.assertEqual(code, 0, err)
+        self.assertIn("The cache has nothing for open", out)
+        self.assertIn("Filters: author=me, state=open", out)
+        self.assertIn("First", out)
+        self.assertNotIn("Second", out)  # bob's
+        self.assertIn("2 pull request(s) in 2 repositories", out)
+        # fixed columns are hidden, the others shown
+        header = next(line for line in out.splitlines() if line.startswith("REPO"))
+        self.assertNotIn("AUTHOR", header)
+        self.assertIn("STATUS", header)
+
+    def test_second_list_does_not_call_github(self) -> None:
+        run_main("list")
+        self.client.calls.clear()
+        code, out, _ = run_main("list", "-A")
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c in self.client.calls if c[0] == "GRAPHQL"], [])
+        self.assertIn("Second", out)
+        self.assertIn("AUTHOR", out)
+
+    def test_update_rescans_scope_only(self) -> None:
+        run_main("list")
+        self.client.calls.clear()
+        run_main("list", "-u", "-r", "^web$")
+        self.assertEqual(
+            [c for c in self.client.calls if c[0] == "GRAPHQL"], [("GRAPHQL", "web")]
+        )
+
+    def test_filters_hide_columns(self) -> None:
+        code, out, _ = run_main(
+            "list", "-S", "pending", "-m", "conflicting", "-C", "never"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("status=pending, mergeable=conflicting", out)
+        header = next(line for line in out.splitlines() if line.startswith("REPO"))
+        self.assertNotIn("STATUS", header)
+        self.assertNotIn("MERGEABLE", header)
+        self.assertIn("Third", out)
+
+    def test_sort_and_reverse(self) -> None:
+        run_main("list")
+        _, out, _ = run_main("list", "-o", "repo", "-R")
+        self.assertLess(out.index("Third"), out.index("First"))
+
+    def test_warns_about_repos_not_scanned_for_the_state(self) -> None:
+        run_main("sync")
+        run_main("sync", "-s", "merged", "-r", "^api$")
+        _, _, err = run_main("list", "-s", "merged")
+        self.assertIn("were not scanned for merged", err)
+
+    def test_no_results(self) -> None:
+        run_main("list")
+        _, out, _ = run_main("list", "-t", "nothing like this")
+        self.assertIn("No pull requests found", out)
+
+    def test_colors_only_when_asked(self) -> None:
+        _, out, _ = run_main("list", "-C", "always")
+        self.assertIn("\033[", out)
+        _, out, _ = run_main("list", "-C", "never")
+        self.assertNotIn("\033[", out)
+
+    def test_no_color_env_in_auto_mode(self) -> None:
+        os.environ["NO_COLOR"] = "1"
+        _, out, _ = run_main("list")
+        self.assertNotIn("\033[", out)
+
+
+class MergeTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [
+                node(1),
+                node(2, isDraft=True),
+                node(5, reviewDecision="REVIEW_REQUIRED"),
+            ],
+            "web": [node(3)],
+        }
+        run_main("sync")
+        self.client.calls.clear()
+
+    def merges(self) -> list[tuple[str, str]]:
+        return [c for c in self.client.calls if c[0] in ("PUT", "DELETE")]
+
+    def test_dry_run_merges_nothing(self) -> None:
+        code, out, _ = run_main("merge", "-n")
+        self.assertEqual(code, 0)
+        self.assertIn("pull/1", out)
+        self.assertIn("pull/3", out)
+        self.assertNotIn("pull/2", out)  # draft
+        self.assertNotIn("pull/5", out)  # not approved
+        self.assertIn("Nothing was merged", out)
+        self.assertEqual(self.merges(), [])
+
+    def test_merge_with_yes_deletes_the_branch_and_updates_the_cache(self) -> None:
+        code, out, err = run_main("merge", "-y", "-d", "0")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.merges(),
+            [
+                ("PUT", "repos/example-org/api/pulls/1/merge"),
+                ("DELETE", "repos/example-org/api/git/refs/heads/topic"),
+                ("PUT", "repos/example-org/web/pulls/3/merge"),
+                ("DELETE", "repos/example-org/web/git/refs/heads/topic"),
+            ],
+        )
+        self.assertIn("Merged 2 of 2", out)
+        numbers = [p["number"] for p in self.cache()["repos"]["api"]["prs"]]
+        self.assertNotIn(1, numbers)
+
+    def test_delay_between_merges(self) -> None:
+        with mock.patch.object(pm.time, "sleep") as sleep:
+            run_main("merge", "-y", "-d", "7")
+        sleep.assert_called_once_with(7)
+
+    def test_state_is_rechecked_before_merging(self) -> None:
+        self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
+        code, out, _ = run_main("merge", "-y", "-d", "0", "-r", "^api$")
+        self.assertEqual(code, 0)
+        self.assertIn("no longer approved and mergeable", out)
+        self.assertEqual(self.merges(), [])
+
+    def test_closed_in_the_meantime(self) -> None:
+        self.client.repos["web"][0]["state"] = "CLOSED"
+        _, out, _ = run_main("merge", "-y", "-d", "0", "-r", "^web$")
+        self.assertIn("no longer open", out)
+        self.assertEqual(self.merges(), [])
+
+    def test_failed_merge_continues(self) -> None:
+        self.client.merge_error = "not allowed"
+        code, out, err = run_main("merge", "-y", "-d", "0")
+        self.assertEqual(code, 0)
+        self.assertIn("not allowed", err)
+        self.assertIn("Merged 0 of 2", out)
+
+    def test_without_terminal_needs_yes(self) -> None:
+        with mock.patch.object(sys.stdin, "isatty", return_value=False):
+            code, _, err = run_main("merge")
+        self.assertEqual(code, 1)
+        self.assertIn("pass -y/--yes", err)
+
+    def test_prompt_answers(self) -> None:
+        with (
+            mock.patch.object(sys.stdin, "isatty", return_value=True),
+            mock.patch("builtins.input", side_effect=["y", "n"]),
+        ):
+            code, out, _ = run_main("merge", "-d", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.merges()), 2)  # one merge and its branch
+        self.assertIn("Merged 1 of 2", out)
+
+    def test_filters_apply(self) -> None:
+        _, out, _ = run_main("merge", "-n", "-r", "^web$")
+        self.assertIn("pull/3", out)
+        self.assertNotIn("pull/1", out)
+
+    def test_other_authors_are_not_merged_by_default(self) -> None:
+        self.client.repos["web"][0]["author"] = {"login": "bob"}
+        run_main("sync")
+        _, out, _ = run_main("merge", "-n")
+        self.assertNotIn("pull/3", out)
+        _, out, _ = run_main("merge", "-n", "-A")
+        self.assertIn("pull/3", out)
+
+
+class ClientTests(IsolatedTestCase):
+    def response(
+        self, status: int, body: Any = None, headers: dict[str, str] | None = None
+    ) -> Any:
+        resp = mock.Mock()
+        resp.status_code = status
+        resp.headers = headers or {}
+        resp.content = b"x" if body is not None else b""
+        resp.json.return_value = body
+        return resp
+
+    def build_client(self, *responses: Any) -> Any:
+        client = pm.Client("t")
+        session = mock.Mock()
+        session.request.side_effect = list(responses)
+        client.local.session = session
+        return client
+
+    def test_retries_server_errors(self) -> None:
+        client = self.build_client(
+            self.response(502), self.response(200, {"login": "me"})
+        )
+        with mock.patch.object(pm.time, "sleep") as sleep:
+            self.assertEqual(client.login(), "me")
+        sleep.assert_called_once_with(pm.RETRY_DELAYS[0])
+
+    def test_gives_up_after_the_retries(self) -> None:
+        client = self.build_client(*[self.response(503)] * (len(pm.RETRY_DELAYS) + 1))
+        with mock.patch.object(pm.time, "sleep"), self.assertRaises(pm.AppError) as ctx:
+            client.rest("GET", "user")
+        self.assertIn("after 4 attempts", str(ctx.exception))
+
+    def test_bad_token_and_rate_limit_stop_at_once(self) -> None:
+        with self.assertRaises(pm.AppError) as ctx:
+            self.build_client(self.response(401)).rest("GET", "user")
+        self.assertIn("rejected the token", str(ctx.exception))
+        limited = self.response(
+            403, {}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1"}
+        )
+        with self.assertRaises(pm.AppError) as ctx:
+            self.build_client(limited).rest("GET", "user")
+        self.assertIn("rate limit", str(ctx.exception))
+
+    def test_client_error_message(self) -> None:
+        client = self.build_client(self.response(405, {"message": "Not mergeable"}))
+        with self.assertRaises(pm.AppError) as ctx:
+            client.rest("PUT", "repos/o/r/pulls/1/merge")
+        self.assertIn("405 Not mergeable", str(ctx.exception))
+
+    def test_graphql_errors(self) -> None:
+        client = self.build_client(
+            self.response(200, {"errors": [{"message": "nope"}]})
+        )
+        with self.assertRaises(pm.AppError) as ctx:
+            client.graphql("query", {})
+        self.assertIn("nope", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
