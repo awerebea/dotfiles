@@ -37,7 +37,7 @@ from typing import IO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -50,9 +50,10 @@ SHORT_VALUE_OPTS = "rdeicL"
 # Settings: environment variable names double as config file keys
 ENV_ROOT = "FZF_CD_ROOT"
 ENV_DEPTH = "FZF_CD_DEPTH"
+ENV_CYCLE = "FZF_CD_CYCLE"
 ENV_CONFIG = "FZF_CD_CONFIG"
 ENV_LOG_LEVEL = "FZF_CD_LOG_LEVEL"
-CONFIG_KEYS = {ENV_ROOT, ENV_DEPTH, ENV_LOG_LEVEL}
+CONFIG_KEYS = {ENV_ROOT, ENV_DEPTH, ENV_CYCLE, ENV_LOG_LEVEL}
 DEFAULT_CONFIG = (
     Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     / PROG_NAME
@@ -86,11 +87,12 @@ FZF_NO_MATCH = 1
 FZF_CANCELLED = 130
 READ_CHUNK = 65536
 
-# The shell function printed by `init`. Output that is not a directory (help,
-# version) is shown instead of being used as the target.
+# The shell function printed by `init`. It turns --cycle on (cdf --no-cycle
+# turns it off again). Output that is not a directory (help, version) is
+# shown instead of being used as the target.
 INIT_FUNCTION = r"""cdf() {
     local __fzf_cd_out
-    __fzf_cd_out=$(command fzf-cd select "$@") || return $?
+    __fzf_cd_out=$(command fzf-cd select --cycle "$@") || return $?
     if [ -d "$__fzf_cd_out" ]; then
         builtin cd -- "$__fzf_cd_out"
     elif [ -n "$__fzf_cd_out" ]; then
@@ -177,6 +179,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     select.add_argument(
+        "--cycle",
+        action="store_const",
+        const=True,
+        dest="cycle",
+        default=None,
+        help=f"wrap around at the ends of the list (env: {ENV_CYCLE}, default: off; "
+        "the cdf function turns it on)",
+    )
+    select.add_argument(
+        "--no-cycle",
+        action="store_const",
+        const=False,
+        dest="cycle",
+        default=None,
+        help="do not wrap around at the ends of the list",
+    )
+    select.add_argument(
         "-e",
         "--exclude",
         metavar="PATTERN",
@@ -255,6 +274,7 @@ EXAMPLES:
     cdf                       # search below the current directory
     cdf mydir                 # with the initial query "mydir"
     cdf -d 3                  # at most 3 levels deep
+    cdf --no-cycle            # do not wrap around at the ends of the list
     cdf -r ~/projects         # below ~/projects
     cdf -e build -i build/dev # exclude build except build/dev
     cdf -i '*.git/*'          # include the .git subdirectories
@@ -350,6 +370,7 @@ class Settings:
     excludes: tuple[str, ...]
     query: str
     backend: str
+    cycle: bool
 
 
 def effective_excludes(extra: Iterable[str], includes: Iterable[str]) -> list[str]:
@@ -361,6 +382,33 @@ def effective_excludes(extra: Iterable[str], includes: Iterable[str]) -> list[st
         for pattern in (*DEFAULT_EXCLUDES, *extra)
         if not any(fnmatch.fnmatchcase(pattern, include) for include in include_patterns)
     ]
+
+
+BOOL_VALUES = {
+    "1": True,
+    "true": True,
+    "yes": True,
+    "on": True,
+    "0": False,
+    "false": False,
+    "no": False,
+    "off": False,
+}
+
+
+def resolve_bool(cli: bool | None, env_name: str, config: dict[str, str], default: bool) -> bool:
+    """Precedence: command line > environment > config file > default."""
+    if cli is not None:
+        return cli
+    text = resolve(None, env_name, config)
+    if not text:
+        return default
+    try:
+        return BOOL_VALUES[text.lower()]
+    except KeyError:
+        raise AppError(
+            f"Invalid {env_name} value: '{text}' (use true, false, yes, no, on, off, 1 or 0)"
+        ) from None
 
 
 def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settings:
@@ -376,6 +424,7 @@ def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settin
         excludes=tuple(effective_excludes(args.exclude, args.include)),
         query=" ".join(args.query),
         backend=args.backend,
+        cycle=resolve_bool(args.cycle, ENV_CYCLE, config, False),
     )
 
 
@@ -529,13 +578,17 @@ def feed(stdin: IO[bytes], items: Iterable[str], extra: str | None) -> None:
         stdin.close()
 
 
-def run_fzf(root: str, query: str, items: Iterable[str], extra: str | None) -> str | None:
+def run_fzf(
+    root: str, query: str, items: Iterable[str], extra: str | None, cycle: bool = False
+) -> str | None:
     """Run fzf over the items and return the picked one, None when nothing was
     picked. fzf runs in the root, so that its previews see the same paths."""
     fzf = shutil.which("fzf")
     if fzf is None:
         raise AppError("fzf is not installed")
     argv = [fzf, "--read0", "--print0", f"--query={query}"]
+    if cycle:
+        argv.append("--cycle")
     log.debug("[fzf] %s (in %s)", " ".join(argv), root)
     try:
         proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -601,7 +654,9 @@ def cmd_select(args: argparse.Namespace) -> int:
         # shell already is, and it goes last so that Enter still takes the
         # first match
         extra = SELF_ENTRY if Path(root).resolve() != Path.cwd().resolve() else None
-        picked = run_fzf(root, settings.query, itertools.chain([first], candidates), extra)
+        picked = run_fzf(
+            root, settings.query, itertools.chain([first], candidates), extra, settings.cycle
+        )
     finally:
         if stream is not None:
             stream.close()
