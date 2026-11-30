@@ -329,6 +329,27 @@ class TestSettings(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("Config file not found", r.stderr)
 
+    def test_cycle_setting(self) -> None:
+        def passed(*args: str, env: dict[str, str] | None = None) -> bool:
+            r = self.select("-r", str(self.tree), *args, env={"FAKE_FZF_PICK": "", **(env or {})})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return "--cycle" in (self.fake_dir / "args").read_text().split("\n")
+
+        self.assertFalse(passed())  # off by default
+        self.assertTrue(passed("--cycle"))
+        self.assertTrue(passed(env={"FZF_CD_CYCLE": "yes"}))
+        self.assertFalse(passed(env={"FZF_CD_CYCLE": "0"}))
+        self.assertFalse(passed("--no-cycle", env={"FZF_CD_CYCLE": "1"}))  # cli over env
+        self.assertTrue(passed("--no-cycle", "--cycle"))  # the last one wins
+        self.assertFalse(passed("--cycle", "--no-cycle"))
+        conf = self.root / "c.conf"
+        conf.write_text("FZF_CD_CYCLE=on\n")
+        self.assertTrue(passed("-c", str(conf)))  # config file
+        self.assertFalse(passed("-c", str(conf), env={"FZF_CD_CYCLE": "off"}))  # env over config
+        r = self.select("-r", str(self.tree), env={"FZF_CD_CYCLE": "maybe"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FZF_CD_CYCLE", r.stderr)
+
     def test_log_levels(self) -> None:
         env = {"FAKE_FZF_PICK": ""}
         quiet = self.select("-r", str(self.tree), env=env)
@@ -361,7 +382,7 @@ class TestInit(Base):
             r = self.run_py("init", shell)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue(r.stdout.startswith("cdf() {"))
-            self.assertIn("command fzf-cd select", r.stdout)
+            self.assertIn("command fzf-cd select --cycle", r.stdout)
 
     def test_function_changes_directory(self) -> None:
         for shell in ("bash", "zsh"):
@@ -378,6 +399,17 @@ class TestInit(Base):
             empty.mkdir(exist_ok=True)
             r = self.shell(shell, f'eval "$(fzf-cd init {shell})"; cdf -r {empty}; pwd')
             self.assertEqual(r.stdout.strip(), str(empty), shell)
+
+    def test_function_cycles_by_default(self) -> None:
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            prefix = f'eval "$(fzf-cd init {shell})"; '
+            args_file = self.fake_dir / "args"
+            self.shell(shell, prefix + f"cdf -r {self.tree}", env={"FAKE_FZF_PICK": ""})
+            self.assertIn("--cycle", args_file.read_text().split("\n"), shell)
+            self.shell(shell, prefix + f"cdf --no-cycle -r {self.tree}", env={"FAKE_FZF_PICK": ""})
+            self.assertNotIn("--cycle", args_file.read_text().split("\n"), shell)
 
     def test_function_shows_help_and_errors(self) -> None:
         for shell in ("bash", "zsh"):

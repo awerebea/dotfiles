@@ -1039,8 +1039,14 @@ cdf -r ~/projects            # below ~/projects
 cdf -d 3                     # at most 3 levels deep
 cdf -e build -i build/dev    # exclude build, except build/dev
 cdf -i '*.git/*'             # bring back the .git subdirectories
+cdf --no-cycle               # do not wrap around at the ends of the list
 fzf-cd select -h             # every option
 ```
+
+The `cdf` function starts fzf with `--cycle`, so the list wraps around at both
+ends; `cdf --no-cycle` turns that off. `FZF_CD_CYCLE` (true, false, yes, no, on,
+off, 1, 0) only applies when `fzf-cd select` is run directly, because the
+function's `--cycle` is a command line option and wins over it.
 
 Excluded by default: `.git`, `*.git/hooks`, `*.git/info`, `*.git/logs`,
 `*.git/objects`, `*.git/refs`, `*.git/rr-cache`, `*.git/worktrees`, `.terraform`
@@ -1059,6 +1065,7 @@ or `FZF_CD_CONFIG` to change it) with `KEY=VALUE` lines:
 | --- | --- | --- |
 | `FZF_CD_ROOT` | `-r/--root` | current directory |
 | `FZF_CD_DEPTH` | `-d/--depth` | no limit (5 through `.shared.sh`) |
+| `FZF_CD_CYCLE` | `--cycle`, `--no-cycle` | off (`cdf` passes `--cycle`) |
 | `FZF_CD_LOG_LEVEL` | `-L/--log-level` | `warning` |
 
 Exit codes: 0 success (also when nothing was picked), 1 failure, 2 usage error,
