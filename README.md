@@ -998,3 +998,78 @@ The tests run the scripts against scratch directories with the real `rsync` and
 a fake `ssh` that runs the remote command locally, so they need no network and
 no remote host. They live in `tests/`, outside the stow packages, so stow never
 links them into `$HOME`.
+
+### [fzf_cd.py](scripts/.local/bin/fzf_cd.py)
+
+Change directory with fzf: pick a directory below a root and jump into it. The
+shell function `cdf` is the interface; `fzf-cd` is the program behind it.
+
+A program cannot change the directory of the shell that runs it, so
+`fzf-cd select` only prints the chosen path and `cdf` (printed by `fzf-cd init`)
+does the `cd`, the same arrangement as `fgb` and `fzf-git-branches`.
+
+When the root has no directory to pick from, `cdf -r /mnt/foo/bar` jumps straight
+into it. Otherwise a `.` entry at the end of the list selects the root itself,
+unless the root is where the shell already is.
+
+#### Requirements
+
+- Python 3.10 or newer, standard library only
+- `fzf`
+- `fd`, optionally: it is used when installed (fast, and it follows `.gitignore`
+  and `.fdignore`), otherwise a built-in walk is used, which reads no ignore files
+
+#### Install
+
+```sh
+# from the repository root: the command is fzf-cd
+ln -s "$PWD/scripts/.local/bin/fzf_cd.py" ~/.local/bin/fzf-cd
+```
+
+`shell_config/.shared.sh` loads the `cdf` function from `fzf-cd init`, cached
+in `~/.cache/fzf-cd/` and regenerated when the program is newer, and sets
+`FZF_CD_DEPTH=5` unless it is already set.
+
+#### Usage
+
+```sh
+cdf                          # pick a directory below the current one
+cdf infra                    # the same, with the initial query "infra"
+cdf -r ~/projects            # below ~/projects
+cdf -d 3                     # at most 3 levels deep
+cdf -e build -i build/dev    # exclude build, except build/dev
+cdf -i '*.git/*'             # bring back the .git subdirectories
+fzf-cd select -h             # every option
+```
+
+Excluded by default: `.git`, `*.git/hooks`, `*.git/info`, `*.git/logs`,
+`*.git/objects`, `*.git/refs`, `*.git/rr-cache`, `*.git/worktrees`, `.terraform`
+and `node_modules`. A pattern without a slash matches a directory name at any
+depth; one with a slash is anchored at the root and its `*` does not cross a
+slash, as in fd. `-i` removes every exclusion that it matches. Symbolic links to
+directories are followed.
+
+#### Configuration
+
+Resolved as command line, then environment, then config file, then default. The
+config file is `${XDG_CONFIG_HOME:-~/.config}/fzf-cd/fzf-cd.conf` (`-c/--config`
+or `FZF_CD_CONFIG` to change it) with `KEY=VALUE` lines:
+
+| Variable | Option | Default |
+| --- | --- | --- |
+| `FZF_CD_ROOT` | `-r/--root` | current directory |
+| `FZF_CD_DEPTH` | `-d/--depth` | no limit (5 through `.shared.sh`) |
+| `FZF_CD_LOG_LEVEL` | `-L/--log-level` | `warning` |
+
+Exit codes: 0 success (also when nothing was picked), 1 failure, 2 usage error,
+130 interrupted.
+
+#### Tests
+
+```sh
+python3 -m unittest discover -s tests -v   # from the repository root
+```
+
+The tests use a fake `fzf` that records its input and answers with a chosen
+entry. They also check that the `fd` and built-in backends list the same
+directories, and that the function works in bash and zsh.

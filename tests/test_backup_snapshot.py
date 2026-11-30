@@ -327,7 +327,9 @@ class TestLocal(Base):
     def test_sigterm_cleans_up(self) -> None:
         fake = self.bin / "rsync"
         fake.write_text(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'rsync fake'; exit 0; fi\nsleep 30\n"
+            "#!/bin/sh\n"
+            "if [ \"$1\" = --version ]; then echo 'rsync fake'; exit 0; fi\n"
+            "exec sleep 30\n"
         )
         fake.chmod(0o755)
         env = dict(self.env)
@@ -353,12 +355,17 @@ class TestLocal(Base):
     def test_sigint_exit_130(self) -> None:
         fake = self.bin / "rsync"
         fake.write_text(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'rsync fake'; exit 0; fi\nsleep 30\n"
+            "#!/bin/sh\n"
+            "if [ \"$1\" = --version ]; then echo 'rsync fake'; exit 0; fi\n"
+            "exec sleep 30\n"
         )
         fake.chmod(0o755)
         p = subprocess.Popen(
             [sys.executable, "-I", str(SNAP), "-s", str(self.src), "-d", str(self.dst), "-q"],
             env=self.env,
+            # A shell may start background jobs with SIGINT ignored, and Python then
+            # installs no Ctrl-C handler
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
             stderr=subprocess.PIPE,
             text=True,
         )
