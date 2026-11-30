@@ -443,6 +443,25 @@ if [[ -f "$HOME/.fzf-git-branches/fzf_git_branches.py" ]]; then
     }
 fi
 
+# fzf-cd (cdf): change directory with fzf, see scripts/.local/bin/fzf_cd.py
+# (installed as ~/.local/bin/fzf-cd, see the README). Shell integration: the
+# cdf function, which changes to the directory picked. The init output is
+# cached (python adds ~40ms per shell start) and regenerated when the program
+# is newer than the cache.
+if command -v fzf-cd &>/dev/null; then
+    export FZF_CD_DEPTH="${FZF_CD_DEPTH:-5}"
+    __fzfcd_shell=bash
+    [[ -n "${ZSH_VERSION-}" ]] && __fzfcd_shell=zsh
+    __fzfcd_init="${XDG_CACHE_HOME:-$HOME/.cache}/fzf-cd/init.$__fzfcd_shell"
+    if [[ ! -s "$__fzfcd_init" || "$(command -v fzf-cd)" -nt "$__fzfcd_init" ]]; then
+        mkdir -p "${__fzfcd_init%/*}"
+        fzf-cd init "$__fzfcd_shell" >"$__fzfcd_init" || rm -f "$__fzfcd_init"
+    fi
+    # shellcheck disable=1090
+    [[ -s "$__fzfcd_init" ]] && source "$__fzfcd_init"
+    unset __fzfcd_shell __fzfcd_init
+fi
+
 # enable direnv
 if command -v "direnv" &>/dev/null; then
     export DIRENV_LOG_FORMAT=
