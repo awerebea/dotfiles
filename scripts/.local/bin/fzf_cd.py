@@ -13,8 +13,8 @@ function `cdf` that runs it and does the cd:
 The candidates come from fd when it is installed (fast, and it follows the
 .gitignore rules), otherwise from a built-in walk. When the root has no
 candidate at all the root itself is printed, so that `cdf -r /mnt/foo/bar`
-jumps there instead of showing an empty picker; otherwise a "." entry at the
-end of the list selects the root itself.
+jumps there instead of showing an empty picker; otherwise a "." entry (first by
+default, see --self) selects the root itself.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from typing import IO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -51,9 +51,10 @@ SHORT_VALUE_OPTS = "rdeicL"
 ENV_ROOT = "FZF_CD_ROOT"
 ENV_DEPTH = "FZF_CD_DEPTH"
 ENV_CYCLE = "FZF_CD_CYCLE"
+ENV_SELF = "FZF_CD_SELF"
 ENV_CONFIG = "FZF_CD_CONFIG"
 ENV_LOG_LEVEL = "FZF_CD_LOG_LEVEL"
-CONFIG_KEYS = {ENV_ROOT, ENV_DEPTH, ENV_CYCLE, ENV_LOG_LEVEL}
+CONFIG_KEYS = {ENV_ROOT, ENV_DEPTH, ENV_CYCLE, ENV_SELF, ENV_LOG_LEVEL}
 DEFAULT_CONFIG = (
     Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     / PROG_NAME
@@ -82,6 +83,10 @@ DEFAULT_EXCLUDES = (
     "node_modules",
 )
 SELF_ENTRY = "."
+# --self: where the "." entry goes in the list. The first line is the one fzf
+# selects when it opens, so "first" makes Enter enter the root itself
+SELF_POSITIONS = ("first", "last", "none")
+DEFAULT_SELF = "first"
 # fzf exits with 1 when nothing matched and 130 when the user cancelled
 FZF_NO_MATCH = 1
 FZF_CANCELLED = 130
@@ -152,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"{PROG_NAME} {__version__}\n"
             "Pick a directory below a root with fzf (fd when available, otherwise a built-in\n"
             "walk) and print its path. When the root has no candidate the root itself is\n"
-            "printed; otherwise a '.' entry at the end of the list selects the root."
+            "printed; otherwise a '.' entry selects the root (see --self)."
         ),
         epilog=SELECT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -194,6 +199,17 @@ def build_parser() -> argparse.ArgumentParser:
         dest="cycle",
         default=None,
         help="do not wrap around at the ends of the list",
+    )
+    select.add_argument(
+        "--self",
+        choices=SELF_POSITIONS,
+        dest="self_entry",
+        metavar="POSITION",
+        help=(
+            "where the '.' entry (the root itself) goes: "
+            f"{', '.join(SELF_POSITIONS)}; first is the one fzf selects when it opens "
+            f"(env: {ENV_SELF}, default: {DEFAULT_SELF})"
+        ),
     )
     select.add_argument(
         "-e",
@@ -275,6 +291,7 @@ EXAMPLES:
     cdf mydir                 # with the initial query "mydir"
     cdf -d 3                  # at most 3 levels deep
     cdf --no-cycle            # do not wrap around at the ends of the list
+    cdf -r ~/x --self last    # the '.' entry at the end of the list
     cdf -r ~/projects         # below ~/projects
     cdf -e build -i build/dev # exclude build except build/dev
     cdf -i '*.git/*'          # include the .git subdirectories
@@ -371,6 +388,7 @@ class Settings:
     query: str
     backend: str
     cycle: bool
+    self_entry: str
 
 
 def effective_excludes(extra: Iterable[str], includes: Iterable[str]) -> list[str]:
@@ -416,6 +434,11 @@ def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settin
     depth_text = resolve(args.depth, ENV_DEPTH, config)
     if depth_text and not re.fullmatch(r"[1-9][0-9]*", depth_text):
         raise AppError(f"Invalid {ENV_DEPTH} value: '{depth_text}' (must be a positive integer)")
+    self_entry = resolve(args.self_entry, ENV_SELF, config, DEFAULT_SELF)
+    if self_entry not in SELF_POSITIONS:
+        raise AppError(
+            f"Invalid {ENV_SELF} value: '{self_entry}' (use {', '.join(SELF_POSITIONS)})"
+        )
     if not Path(root).is_dir():
         raise AppError(f"Not a directory: {root}")
     return Settings(
@@ -425,6 +448,7 @@ def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settin
         query=" ".join(args.query),
         backend=args.backend,
         cycle=resolve_bool(args.cycle, ENV_CYCLE, config, False),
+        self_entry=self_entry,
     )
 
 
@@ -566,21 +590,17 @@ class FdStream:
         self.proc.wait()
 
 
-def feed(stdin: IO[bytes], items: Iterable[str], extra: str | None) -> None:
-    """Write NUL separated items (then extra) to fzf from a thread, so that
-    fzf shows the first ones while the rest is still being found."""
+def feed(stdin: IO[bytes], items: Iterable[str]) -> None:
+    """Write NUL separated items to fzf from a thread, so that fzf shows the
+    first ones while the rest is still being found."""
     with contextlib.suppress(OSError):  # fzf may exit before reading it all
         for item in items:
             stdin.write(os.fsencode(item) + b"\0")
-        if extra is not None:
-            stdin.write(os.fsencode(extra) + b"\0")
     with contextlib.suppress(OSError):
         stdin.close()
 
 
-def run_fzf(
-    root: str, query: str, items: Iterable[str], extra: str | None, cycle: bool = False
-) -> str | None:
+def run_fzf(root: str, query: str, items: Iterable[str], cycle: bool = False) -> str | None:
     """Run fzf over the items and return the picked one, None when nothing was
     picked. fzf runs in the root, so that its previews see the same paths."""
     fzf = shutil.which("fzf")
@@ -596,7 +616,7 @@ def run_fzf(
         raise AppError(f"Cannot run fzf: {exc.strerror}") from exc
     assert proc.stdin is not None
     assert proc.stdout is not None
-    writer = threading.Thread(target=feed, args=(proc.stdin, items, extra), daemon=True)
+    writer = threading.Thread(target=feed, args=(proc.stdin, items), daemon=True)
     writer.start()
     try:
         output = proc.stdout.read()
@@ -651,12 +671,16 @@ def cmd_select(args: argparse.Namespace) -> int:
             print(root)
             return 0
         # "." is the root itself; it is pointless when the root is where the
-        # shell already is, and it goes last so that Enter still takes the
-        # first match
-        extra = SELF_ENTRY if Path(root).resolve() != Path.cwd().resolve() else None
-        picked = run_fzf(
-            root, settings.query, itertools.chain([first], candidates), extra, settings.cycle
-        )
+        # shell already is. The first line is the one fzf selects when it
+        # opens, so Enter takes "." when it comes first and the first match
+        # when it comes last
+        items: Iterable[str] = itertools.chain([first], candidates)
+        if settings.self_entry != "none" and Path(root).resolve() != Path.cwd().resolve():
+            if settings.self_entry == "first":
+                items = itertools.chain([SELF_ENTRY], items)
+            else:
+                items = itertools.chain(items, [SELF_ENTRY])
+        picked = run_fzf(root, settings.query, items, settings.cycle)
     finally:
         if stream is not None:
             stream.close()
