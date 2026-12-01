@@ -132,11 +132,12 @@ class TestCli(Base):
 
 
 class TestSelect(Base):
-    def test_candidates_exclude_defaults_and_add_self_entry_last(self) -> None:
+    def test_candidates_exclude_defaults_and_add_self_entry_first(self) -> None:
         r = self.select("-r", str(self.tree), "--backend", "python")
         self.assertEqual(r.returncode, 0, r.stderr)
         items = self.fzf_input()
-        self.assertEqual(items[-1], ".")
+        self.assertEqual(items[0], ".")  # the line fzf selects when it opens
+        self.assertNotIn(".", items[1:])
         names = set(items)
         for expected in ("a", "a/b", ".hid", "build/dev", "proj.git", "x", "deep/1"):
             self.assertIn(expected, names)
@@ -328,6 +329,35 @@ class TestSettings(Base):
         r = self.select("-c", str(self.root / "missing.conf"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("Config file not found", r.stderr)
+
+    def test_self_entry_position(self) -> None:
+        def items(*args: str, env: dict[str, str] | None = None) -> list[str]:
+            r = self.select("-r", str(self.tree), *args, env={"FAKE_FZF_PICK": "", **(env or {})})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return self.fzf_input()
+
+        first = items()  # first is the default
+        self.assertEqual((first[0], first.count(".")), (".", 1))
+        self.assertEqual(items("--self", "first"), first)
+        last = items("--self", "last")
+        self.assertEqual((last[-1], last.count(".")), (".", 1))
+        self.assertEqual(last[:-1], first[1:])  # the same candidates, same order
+        self.assertNotIn(".", items("--self", "none"))
+        self.assertEqual(items(env={"FZF_CD_SELF": "last"})[-1], ".")  # env
+        self.assertEqual(items("--self", "first", env={"FZF_CD_SELF": "none"})[0], ".")  # cli
+        conf = self.root / "c.conf"
+        conf.write_text("FZF_CD_SELF=last\n")
+        self.assertEqual(items("-c", str(conf))[-1], ".")  # config file
+        self.assertEqual(items("-c", str(conf), env={"FZF_CD_SELF": "none"}).count("."), 0)
+        # the root being the current directory never gets an entry
+        r = self.select("--self", "first", cwd=self.tree, env={"FAKE_FZF_PICK": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(".", self.fzf_input())
+        # an invalid value is a usage error on the command line, an error elsewhere
+        self.assertEqual(self.select("--self", "middle").returncode, 2)
+        r = self.select("-r", str(self.tree), env={"FZF_CD_SELF": "middle"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FZF_CD_SELF", r.stderr)
 
     def test_cycle_setting(self) -> None:
         def passed(*args: str, env: dict[str, str] | None = None) -> bool:

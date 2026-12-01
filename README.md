@@ -1009,8 +1009,11 @@ A program cannot change the directory of the shell that runs it, so
 does the `cd`, the same arrangement as `fgb` and `fzf-git-branches`.
 
 When the root has no directory to pick from, `cdf -r /mnt/foo/bar` jumps straight
-into it. Otherwise a `.` entry at the end of the list selects the root itself,
-unless the root is where the shell already is.
+into it. Otherwise a `.` entry selects the root itself, unless the root is where
+the shell already is. By default it is the first line, the one fzf selects when
+it opens, so Enter enters the root and one step up reaches the first
+subdirectory; `--self last` puts it at the end of the list (Enter then takes the
+first match) and `--self none` leaves it out.
 
 #### Requirements
 
@@ -1040,6 +1043,7 @@ cdf -d 3                     # at most 3 levels deep
 cdf -e build -i build/dev    # exclude build, except build/dev
 cdf -i '*.git/*'             # bring back the .git subdirectories
 cdf --no-cycle               # do not wrap around at the ends of the list
+cdf -r ~/x --self last       # the "." entry at the end of the list
 fzf-cd select -h             # every option
 ```
 
@@ -1065,6 +1069,7 @@ or `FZF_CD_CONFIG` to change it) with `KEY=VALUE` lines:
 | --- | --- | --- |
 | `FZF_CD_ROOT` | `-r/--root` | current directory |
 | `FZF_CD_DEPTH` | `-d/--depth` | no limit (5 through `.shared.sh`) |
+| `FZF_CD_SELF` | `--self first\|last\|none` | `first` |
 | `FZF_CD_CYCLE` | `--cycle`, `--no-cycle` | off (`cdf` passes `--cycle`) |
 | `FZF_CD_LOG_LEVEL` | `-L/--log-level` | `warning` |
 
