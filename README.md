@@ -1025,9 +1025,14 @@ first match) and `--self none` leaves it out.
 #### Install
 
 ```sh
-# from the repository root: the command is fzf-cd
-ln -s "$PWD/scripts/.local/bin/fzf_cd.py" ~/.local/bin/fzf-cd
+# from the repository root: the command is fzf-cd, as a relative link
+ln -s ../../GitHub/dotfiles/scripts/.local/bin/fzf_cd.py ~/.local/bin/fzf-cd
+# the config file (a commented template) is the stow package fzf-cd/
+stow fzf-cd
 ```
+
+The link target is relative to `~/.local/bin`, so adjust it when the repository is
+not at `~/GitHub/dotfiles`.
 
 `shell_config/.shared.sh` loads the `cdf` function from `fzf-cd init`, cached
 in `~/.cache/fzf-cd/` and regenerated when the program is newer, and sets
