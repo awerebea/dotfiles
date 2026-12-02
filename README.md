@@ -790,6 +790,7 @@ claude-session list -u -s path # unnamed sessions by directory
 claude-session list -C always | less -R   # keep the colors in a pipe
 claude-session info infra      # everything known about a session
 claude-session rename old new
+claude-session fork infra      # a new session copied from infra
 claude-session remove infra    # drop from the list (sync skips it)
 claude-session remove -P infra # delete its data for good
 ```
@@ -818,6 +819,7 @@ The query matches the name and directory columns only.
 | `ctrl-alt-d` | Delete the selected sessions' data, closing open ones (asks)  |
 | `ctrl-r`     | Rename the session under the cursor                           |
 | `ctrl-o`     | Show its info                                                 |
+| `alt-n`      | Fork it into a new session, asking for the fork's name        |
 | `alt-a`      | Cycle the sessions shown: named, all, unnamed                 |
 | `alt-t`      | Show or hide the AI title column                              |
 | `alt-c`      | Cycle the date columns: last active, created, both            |
@@ -828,6 +830,19 @@ The view keys last until the picker closes; their defaults come from the
 options below. Dates sort newest first, names and directories A-Z, statuses
 open first; the sorted column is marked `v` or `^`. Sessions whose name matches
 the NAME argument are listed first.
+
+#### Forking
+
+`fork` (`alt-n` in the resume picker) starts a new session as a copy of an
+existing one (`claude --resume ID --fork-session`); the source is left as it
+is, even when it is open. The fork's name is asked for, suggested as
+`<name>-fork`, and it starts in the source's directory (`-H/--here` stays put).
+
+A fork copies its source's name, so an empty name needs a detour: the fork of
+a named session is called `<name>-fork-tmp` while it runs and loses the name
+when it ends (the SessionEnd hook, or `sync` after a crash), unless it was
+renamed meanwhile. It is then an ordinary unnamed session, listed with
+`-a`/`-u`. A fork of an unnamed session with an empty name simply has none.
 
 #### Removing and deleting
 
@@ -860,8 +875,8 @@ command line wins over the environment, which wins over the file.
 | `CLAUDE_SESSION_CLAUDE_BIN`   | The claude executable                         |
 | `CLAUDE_SESSION_REGISTRY`     | The registry file                             |
 
-The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `ALL`, `TITLES`,
-`DATES`, `SORT` and `REVERSE`, e.g. `CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
+The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `FORK`, `ALL`,
+`TITLES`, `DATES`, `SORT` and `REVERSE`, e.g. `CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
 
 Output is colored where it goes to a terminal and plain where it is piped or
 redirected (`auto`, the default; stdout and stderr are judged separately).

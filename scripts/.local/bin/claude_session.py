@@ -40,6 +40,7 @@ import sys
 import tempfile
 import termios
 import time
+import uuid
 import tty
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
@@ -48,7 +49,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -64,6 +65,7 @@ ENV_CLAUDE_BIN = "CLAUDE_SESSION_CLAUDE_BIN"
 ENV_KEY_REMOVE = "CLAUDE_SESSION_KEY_REMOVE"
 ENV_KEY_RENAME = "CLAUDE_SESSION_KEY_RENAME"
 ENV_KEY_INFO = "CLAUDE_SESSION_KEY_INFO"
+ENV_KEY_FORK = "CLAUDE_SESSION_KEY_FORK"
 ENV_KEY_PURGE = "CLAUDE_SESSION_KEY_PURGE"
 ENV_KEY_ALL = "CLAUDE_SESSION_KEY_ALL"
 ENV_KEY_TITLES = "CLAUDE_SESSION_KEY_TITLES"
@@ -82,6 +84,7 @@ CONFIG_KEYS = {
     ENV_KEY_REMOVE,
     ENV_KEY_RENAME,
     ENV_KEY_INFO,
+    ENV_KEY_FORK,
     ENV_KEY_PURGE,
     ENV_KEY_ALL,
     ENV_KEY_TITLES,
@@ -122,6 +125,7 @@ FZF_CANCELLED = 130
 DEFAULT_KEY_REMOVE = "ctrl-d"
 DEFAULT_KEY_RENAME = "ctrl-r"
 DEFAULT_KEY_INFO = "ctrl-o"
+DEFAULT_KEY_FORK = "alt-n"
 DEFAULT_KEY_PURGE = "ctrl-alt-d"
 DEFAULT_KEY_ALL = "alt-a"
 DEFAULT_KEY_TITLES = "alt-t"
@@ -135,6 +139,7 @@ PICKER_KEYS = {
     "purge": (ENV_KEY_PURGE, DEFAULT_KEY_PURGE),
     "rename": (ENV_KEY_RENAME, DEFAULT_KEY_RENAME),
     "info": (ENV_KEY_INFO, DEFAULT_KEY_INFO),
+    "fork": (ENV_KEY_FORK, DEFAULT_KEY_FORK),
     "scope": (ENV_KEY_ALL, DEFAULT_KEY_ALL),
     "titles": (ENV_KEY_TITLES, DEFAULT_KEY_TITLES),
     "dates": (ENV_KEY_DATES, DEFAULT_KEY_DATES),
@@ -154,6 +159,12 @@ SORT_LABELS = {
     "path": "directory",
     "status": "status",
 }
+# Pickers that resume the chosen session; only they offer the fork key
+BROWSE_PURPOSES = ("resume", "manage")
+# A fork of a named session is suggested this name; one started with an
+# empty name gets the other until it ends, then has none (see settle_fork)
+FORK_SUFFIX = "-fork"
+TEMP_FORK_SUFFIX = "-fork-tmp"
 # Natural order: newest first for dates; A-Z, open first otherwise
 DESCENDING_SORTS = {"active", "created"}
 STATUS_RANK = {"open": 0, "": 1, "hidden": 2}
@@ -161,6 +172,7 @@ PICKER_TITLES = {
     "resume": "Resume Claude Session",
     "manage": "Manage Claude Sessions",
     "info": "Claude Session Info",
+    "fork": "Fork Claude Session",
     "rename": "Rename Claude Session",
     "remove": "Remove Claude Sessions",
 }
@@ -225,6 +237,52 @@ COLOR_HELP = (
     "color the output: auto (in terminals), always (also when piped) or "
     f"never (env: {ENV_COLOR}, default: auto)"
 )
+
+
+def configure_fork(fork: argparse.ArgumentParser) -> None:
+    add_launch_options(fork)
+    fork.usage = f"{PROG} fork [OPTIONS] SESSION [NEW_NAME] [-- CLAUDE_ARG...]"
+    fork.add_argument(
+        "session",
+        metavar="SESSION",
+        help="session name, a unique prefix of it or a session ID",
+    )
+    fork.add_argument(
+        "new_name",
+        nargs="?",
+        metavar="NEW_NAME",
+        help=(
+            f"name of the fork; asked for in a terminal, suggested as "
+            f"NAME{FORK_SUFFIX}. Empty: the fork of a named session is called "
+            f"NAME{TEMP_FORK_SUFFIX} until it ends, then has no name"
+        ),
+    )
+    fork.epilog = (
+        "Arguments after '--' are passed to claude (e.g. -- --model opus).\n"
+        "The source session is left as it is, even when it is open."
+    )
+
+
+def add_launch_options(parser: argparse.ArgumentParser) -> None:
+    """Options of the commands that start claude: resume and fork."""
+    parser.add_argument(
+        "-H",
+        "--here",
+        action="store_true",
+        help="stay in the current directory instead of the session's one",
+    )
+    parser.add_argument(
+        "-b",
+        "--claude-bin",
+        metavar="PATH",
+        help=f"claude executable (env: {ENV_CLAUDE_BIN}, default: claude)",
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="print the command instead of running it",
+    )
 
 
 def add_output_options(
@@ -364,29 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
         scoped=True,
         aliases=["manage"],
     )
-    resume.add_argument(
-        "-H",
-        "--here",
-        action="store_true",
-        help="stay in the current directory instead of the session's one",
-    )
-    resume.add_argument(
-        "-b",
-        "--claude-bin",
-        metavar="PATH",
-        help=f"claude executable (env: {ENV_CLAUDE_BIN}, default: claude)",
-    )
+    add_launch_options(resume)
     resume.add_argument(
         "-f",
         "--force",
         action="store_true",
         help="resume even if the session is open in another terminal",
-    )
-    resume.add_argument(
-        "-n",
-        "--dry-run",
-        action="store_true",
-        help="print the command instead of running it",
     )
     resume.add_argument(
         "-1",
@@ -416,6 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
         "closing open ones\n"
         f"  {DEFAULT_KEY_RENAME:<11} rename the session under the cursor\n"
         f"  {DEFAULT_KEY_INFO:<11} show its info\n"
+        f"  {DEFAULT_KEY_FORK:<11} fork it into a new session, asking for its "
+        "name\n"
         f"  {'ctrl-t':<11} select, ctrl-y or enter: accept\n"
         "View keys (until the picker closes):\n"
         f"  {DEFAULT_KEY_ALL:<11} cycle sessions: named, all, unnamed\n"
@@ -425,9 +468,14 @@ def build_parser() -> argparse.ArgumentParser:
         "directory, status\n"
         f"  {DEFAULT_KEY_REVERSE:<11} reverse the sort order\n"
         "Change them with CLAUDE_SESSION_KEY_<ACTION> (env or config), e.g.\n"
-        f"{ENV_KEY_PURGE}=ctrl-x; ACTION is REMOVE, PURGE, RENAME, INFO, ALL,\n"
-        "TITLES, DATES, SORT or REVERSE."
+        f"{ENV_KEY_PURGE}=ctrl-x; ACTION is REMOVE, PURGE, RENAME, INFO, FORK,\n"
+        "ALL, TITLES, DATES, SORT or REVERSE."
     )
+
+    fork = add_command(
+        "fork", "Start a new session as a copy of an existing one", scoped=True
+    )
+    configure_fork(fork)
 
     info = add_command("info", "Show what is known about a session", scoped=True)
     info.usage = f"{PROG} info [OPTIONS] [NAME...]"
@@ -582,10 +630,13 @@ def settings(args: argparse.Namespace) -> dict[str, str]:
 
 
 def registry_path(args: argparse.Namespace, config: dict[str, str]) -> Path:
-    path = Path(
-        resolve(args.registry, ENV_REGISTRY, config, str(DEFAULT_REGISTRY))
-    ).expanduser()
-    log.info("Registry: %s", path)
+    """The registry file, resolved once per run."""
+    if "registry_path" not in vars(args):
+        args.registry_path = Path(
+            resolve(args.registry, ENV_REGISTRY, config, str(DEFAULT_REGISTRY))
+        ).expanduser()
+        log.info("Registry: %s", args.registry_path)
+    path: Path = args.registry_path
     return path
 
 
@@ -605,6 +656,8 @@ def now() -> str:
 class Registry:
     sessions: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
     hidden: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
+    # Forks with a temporary name, by session ID: {"temp_name": ...}
+    forks: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
 
 
 def upgrade_v1(sessions: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -636,7 +689,10 @@ def load_registry(path: Path) -> Registry:
         sessions = upgrade_v1(sessions)
     elif version != REGISTRY_FORMAT:
         raise AppError(f"Unsupported registry format {version!r} in {path}")
-    return Registry(sessions, hidden)
+    forks = data.get("forks", {})
+    if not isinstance(forks, dict):
+        raise AppError(f"Unexpected registry format in {path}")
+    return Registry(sessions, hidden, forks)
 
 
 def save_registry(path: Path, registry: Registry) -> None:
@@ -656,6 +712,7 @@ def save_registry(path: Path, registry: Registry) -> None:
                     "version": REGISTRY_FORMAT,
                     "sessions": dict(sorted(registry.sessions.items())),
                     "hidden": dict(sorted(registry.hidden.items())),
+                    **({"forks": registry.forks} if registry.forks else {}),
                 },
                 fh,
                 indent=2,
@@ -1312,6 +1369,15 @@ class PickerMode:
     # Sessions whose name matches the NAME argument, listed first
     first: frozenset[str] = frozenset()
 
+    def actions(self) -> list[str]:
+        """Its keys that act on sessions; forking only where one is resumed."""
+        return [
+            action
+            for action in PICKER_KEYS
+            if action not in VIEW_ACTIONS
+            and (action != "fork" or self.purpose in BROWSE_PURPOSES)
+        ]
+
 
 def picker_keys(config: dict[str, str]) -> dict[str, str]:
     keys = {
@@ -1339,12 +1405,12 @@ def run_fzf(
         raise AppError("fzf not found")
     keys, purpose, multi = mode.keys, mode.purpose, mode.multi
     columns, rows = session_rows(sessions, view, first=mode.first)
-    actions = [a for a in PICKER_KEYS if a not in VIEW_ACTIONS]
+    actions = mode.actions()
     hints = ", ".join(f"{keys[action]}:{action}" for action in actions)
     hints += ", ctrl-t:toggle+down, ctrl-y:accept" if multi else ", ctrl-y:accept"
     view_hints = ", ".join(f"{keys[action]}:{action}" for action in VIEW_ACTIONS)
     accept = "accept" if purpose == "remove" else "clear-multi+accept"
-    printed = ("rename", "info", *VIEW_ACTIONS)
+    printed = (*(a for a in actions if a not in ("remove", "purge")), *VIEW_ACTIONS)
     command = [
         fzf,
         *fzf_colors(),
@@ -1521,8 +1587,8 @@ def pick_session(
     """Run the picker until sessions are chosen; actions on sessions and view
     toggles reopen it. `only` limits it to these sessions.
 
-    Return (action, session IDs, sessions shown), where the action is "info"
-    or "" (Enter).
+    Return (action, session IDs, sessions shown), where the action is "info",
+    "fork" or "" (Enter).
     """
     action = ""
     while True:
@@ -1580,7 +1646,7 @@ def choose_sessions(
             "or use -a/--all)"
         )
     browse = purpose in ("resume", "manage")
-    prefixes = browse or purpose == "info"
+    prefixes = browse or purpose in ("info", "fork")
     matches = match_sessions(sessions, query, prefixes) if query else []
     picker = can_pick()
     if len(matches) == 1 and (
@@ -1685,6 +1751,7 @@ def forget(path: Path, session_id: str) -> None:
         registry = load_registry(path)
         known = registry.sessions.pop(session_id, None) is not None
         known = registry.hidden.pop(session_id, None) is not None or known
+        known = registry.forks.pop(session_id, None) is not None or known
         if known:
             log.info("Dropping %s from the registry", session_id)
             save_registry(path, registry)
@@ -2053,14 +2120,40 @@ def cmd_hook(args: argparse.Namespace) -> int:
     )
     with locked(path):
         registry = load_registry(path)
-        messages = apply_entry(
-            registry, session_id, summary.title, cwd, transcript_path
+        title, marked = settle_fork(
+            registry, session_id, summary.title, transcript_path
         )
-        if messages:
+        messages = apply_entry(registry, session_id, title, cwd, transcript_path)
+        if messages or marked:
             save_registry(path, registry)
     for message in messages:
         echo(message)
     return 0
+
+
+def settle_forks(
+    registry: Registry, live: dict[str, dict[str, str]], dry_run: bool
+) -> tuple[list[str], set[str]]:
+    """For sync: settle the forks that ended without the hook (a crash), as
+    settle_fork does. Return messages and the IDs of forks left unnamed."""
+    messages: list[str] = []
+    cleared: set[str] = set()
+    for session_id in [i for i in registry.forks if i not in live]:
+        transcript = find_transcript(session_id, {})
+        if transcript is None:
+            # Purged, or claude never started
+            registry.forks.pop(session_id)
+            continue
+        title = read_transcript(transcript).title
+        if dry_run:
+            if title == registry.forks[session_id].get("temp_name"):
+                cleared.add(session_id)
+        elif settle_fork(registry, session_id, title, transcript)[0] is None:
+            cleared.add(session_id)
+    for session_id in sorted(cleared):
+        what = paint(session_id, COLOR_MAGENTA)
+        messages.append(f"{paint('Cleared', COLOR_YELLOW_BOLD)} fork name: {what}")
+    return messages, cleared
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -2075,12 +2168,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if summary.title is not None:
             session_id = summary.session_id or transcript.stem
             found.append((session_id, summary.title, summary.cwd, transcript))
+    live = live_sessions()
     with locked(path):
         registry = load_registry(path)
         sessions = registry.sessions
-        messages = []
+        forks = len(registry.forks)
+        messages, cleared = settle_forks(registry, live, args.dry_run)
         for session_id, title, cwd, transcript in found:
-            messages += apply_entry(registry, session_id, title, cwd, transcript)
+            name = None if session_id in cleared else title
+            messages += apply_entry(registry, session_id, name, cwd, transcript)
         if args.prune:
             for session_id in [
                 i
@@ -2103,7 +2199,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         prefix = f"{paint('[dry-run]', COLOR_CYAN)} " if args.dry_run else ""
         for message in messages:
             echo(f"{prefix}{message}", sys.stdout)
-        if messages and not args.dry_run:
+        if (messages or len(registry.forks) != forks) and not args.dry_run:
             save_registry(path, registry)
     counts = (
         f"{paint(str(len(sessions)), COLOR_BOLD)} session(s) registered, "
@@ -2204,16 +2300,86 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if action == "info":
             print_details(session_id, entry)
             return 0
-        if not entry.get("open_pid") or args.force:
+        if action == "fork":
+            # The source may be open: a fork leaves it alone
+            name = ask_fork_name(session_id, entry)
+            if name is not None:
+                return fork_session(args, config, session_id, entry, name)
+            dim("Fork cancelled")
+        elif not entry.get("open_pid") or args.force:
             break
-        if not can_pick():
+        elif not can_pick():
             raise AppError(open_hint(session_id, entry))
-        if switch_to(session_id, entry):
+        elif switch_to(session_id, entry):
             return 0
-        # Declined: back to the picker
+        # Cancelled or declined: back to the picker
         mode = PickerMode(purpose, picker_keys(config))
         action, chosen, sessions = pick_session(path, query, view, mode)
     return exec_claude(args, config, session_id, entry)
+
+
+def ask_fork_name(session_id: str, entry: dict[str, str]) -> str | None:
+    """The fork's name, suggested as NAME-fork; "" for none, None when
+    cancelled."""
+    name = entry.get("name", "")
+    header = (
+        f"{paint('Fork', COLOR_BOLD)} session {label(session_id, entry)} "
+        f"{paint('(enter: start, empty: unnamed fork, esc: cancel)', COLOR_DIM)}"
+    )
+    return prompt_text("Name:", f"{name}{FORK_SUFFIX}" if name else "", header)
+
+
+@dataclasses.dataclass(frozen=True)
+class Fork:
+    """A new session started from another one (claude --fork-session)."""
+
+    session_id: str
+    name: str
+    # The name is temporary: cleared when the fork ends
+    temporary: bool
+    registry: Path
+
+
+def fork_session(
+    args: argparse.Namespace,
+    config: dict[str, str],
+    session_id: str,
+    entry: dict[str, str],
+    name: str,
+) -> int:
+    """Start a fork named `name`. A fork of a named session would keep that
+    name, so an empty name means a temporary one (see settle_fork)."""
+    source = entry.get("name", "")
+    temporary = not name and bool(source)
+    fork = Fork(
+        session_id=str(uuid.uuid4()),
+        name=f"{source}{TEMP_FORK_SUFFIX}" if temporary else name,
+        temporary=temporary,
+        registry=registry_path(args, config),
+    )
+    return exec_claude(args, config, session_id, entry, fork)
+
+
+def mark_temporary(fork: Fork) -> None:
+    with locked(fork.registry):
+        registry = load_registry(fork.registry)
+        registry.forks[fork.session_id] = {"temp_name": fork.name}
+        save_registry(fork.registry, registry)
+
+
+def settle_fork(
+    registry: Registry, session_id: str, title: str | None, transcript: Path
+) -> tuple[str | None, bool]:
+    """Clear the temporary name of a fork that has ended, unless it was
+    renamed since. Return its name now and whether there was a mark."""
+    mark = registry.forks.pop(session_id, None)
+    if mark is None:
+        return title, False
+    if title == mark.get("temp_name"):
+        log.info("Clearing the temporary name of %s", session_id)
+        append_title(transcript, session_id, "")
+        return None, True
+    return title, True
 
 
 def exec_claude(
@@ -2221,6 +2387,7 @@ def exec_claude(
     config: dict[str, str],
     session_id: str,
     entry: dict[str, str],
+    fork: Fork | None = None,
 ) -> int:
     claude = resolve(args.claude_bin, ENV_CLAUDE_BIN, config, DEFAULT_CLAUDE_BIN)
     claude_path = shutil.which(claude)
@@ -2231,12 +2398,26 @@ def exec_claude(
         cwd = os.getcwd()
     elif not Path(cwd).is_dir():
         raise AppError(f"Session directory no longer exists: {cwd} (use -H/--here)")
-    command = [claude, "--resume", session_id, *args.claude_args]
+    command = [claude, "--resume", session_id]
+    if fork:
+        command += ["--fork-session", "--session-id", fork.session_id]
+        command += ["--name", fork.name] if fork.name else []
+    command += args.claude_args
     log.info("Running in %s: %s", cwd, shlex.join(command))
     if args.dry_run:
         print(f"cd {shlex.quote(cwd)} && {shlex.join(command)}")
         return 0
-    done("Resuming", f"{label(session_id, entry)} in {paint(cwd, COLOR_BOLD)}")
+    where = f"in {paint(cwd, COLOR_BOLD)}"
+    if fork:
+        if fork.temporary:
+            mark_temporary(fork)
+        new = label(fork.session_id, {"name": fork.name})
+        note = " (named until it ends)" if fork.temporary else ""
+        short = paint(fork.session_id[:SHORT_ID], COLOR_MAGENTA)
+        new += f" ({short})" if fork.name else ""
+        done("Forking", f"{label(session_id, entry)} -> {new}{note} {where}")
+    else:
+        done("Resuming", f"{label(session_id, entry)} {where}")
     os.chdir(cwd)
     os.execv(claude_path, command)
     return 0  # not reached
@@ -2333,6 +2514,29 @@ def remove_entries(path: Path, session_ids: Sequence[str]) -> None:
         save_registry(path, registry)
 
 
+def cmd_fork(args: argparse.Namespace) -> int:
+    config = settings(args)
+    path = registry_path(args, config)
+    action, chosen, sessions = choose_sessions(
+        path, config, args.session, view_of(args, config), "fork"
+    )
+    session_id = chosen[0]
+    entry = sessions[session_id]
+    if action == "info":
+        print_details(session_id, entry)
+        return 0
+    name = args.new_name
+    if name is None:
+        if can_pick():
+            name = ask_fork_name(session_id, entry)
+            if name is None:
+                dim("Fork cancelled")
+                return 1
+        else:
+            name = f"{entry['name']}{FORK_SUFFIX}" if entry.get("name") else ""
+    return fork_session(args, config, session_id, entry, name.strip())
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     config = settings(args)
     path = registry_path(args, config)
@@ -2400,7 +2604,12 @@ _claude-session_names() {
 _claude-session() {
   local curcontext="$curcontext" state line ret=1
   local -a common
-  local -a scope color
+  local -a scope color launch
+  launch=(
+    '(-H --here)'{-H,--here}'[stay in the current directory]'
+    '(-b --claude-bin)'{-b+,--claude-bin=}'[claude executable]:file:_files'
+    '(-n --dry-run)'{-n,--dry-run}'[print the command instead of running it]'
+  )
   color=(
     '(-C --color)'{-C+,--color=}'[when to color the output]:when:(auto always never)'
     '(-L --log-level)'{-L+,--log-level=}'[log level]:level:(error warning info debug)'
@@ -2433,6 +2642,7 @@ _claude-session() {
       commands=(
         'resume:pick a session to resume'
         'manage:pick a session to resume (alias of resume)'
+        'fork:start a new session as a copy of an existing one'
         'info:show what is known about a session'
         'list:list registered and open named sessions'
         'hook:update the registry from a SessionEnd hook event'
@@ -2449,13 +2659,15 @@ _claude-session() {
       curcontext="${curcontext%:*:*}:claude-session-$line[1]:"
       case $line[1] in
         resume|manage)
-          _arguments -S $common $scope \
+          _arguments -S $common $scope $launch \
             '(-1 --select-1)'{-1,--select-1}'[skip the picker for a single match]' \
-            '(-H --here)'{-H,--here}'[stay in the current directory]' \
-            '(-b --claude-bin)'{-b+,--claude-bin=}'[claude executable]:file:_files' \
             '(-f --force)'{-f,--force}'[resume even if the session is open]' \
-            '(-n --dry-run)'{-n,--dry-run}'[print the command instead of running it]' \
             '*:session name:_claude-session_names' && ret=0
+          ;;
+        fork)
+          _arguments -S $common $scope $launch \
+            '1:session name:_claude-session_names' \
+            '2:name of the fork:' && ret=0
           ;;
         info)
           _arguments $common $scope '*:session name:_claude-session_names' && ret=0
@@ -2504,6 +2716,7 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 COMMANDS = {
     "completion": cmd_completion,
+    "fork": cmd_fork,
     "hook": cmd_hook,
     "info": cmd_info,
     "list": cmd_list,
@@ -2570,7 +2783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
     # Everything after `--` goes to claude, so unquoted multi-word names work
     claude_args: list[str] = []
-    if argv[command] in ("resume", "manage") and "--" in argv:
+    if argv[command] in ("resume", "manage", "fork") and "--" in argv:
         split = argv.index("--")
         argv, claude_args = argv[:split], argv[split + 1 :]
     args = parser.parse_args(argv)
