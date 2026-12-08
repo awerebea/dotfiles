@@ -9,6 +9,7 @@ function `cdf` that runs it and does the cd:
     cdf                 # pick a directory below the current one
     cdf -r ~/projects   # pick a directory below ~/projects
     cdf infra           # the same, with the initial query "infra"
+    cdf ../..           # a path as the first argument is the root, like -r
 
 The candidates come from fd when it is installed (fast, and it follows the
 .gitignore rules), otherwise from a built-in walk. When the root has no
@@ -37,7 +38,7 @@ from typing import IO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -83,6 +84,10 @@ DEFAULT_EXCLUDES = (
     "node_modules",
 )
 SELF_ENTRY = "."
+# A first argument of one of these shapes is the root, not part of the query.
+# Only the shape decides, never what exists on disk
+PATH_WORDS = (".", "..", "~")
+PATH_PREFIXES = ("/", "./", "../", "~/")
 # --self: where the "." entry goes in the list. The first line is the one fzf
 # selects when it opens, so "first" makes Enter enter the root itself
 SELF_POSITIONS = ("first", "last", "none")
@@ -166,7 +171,9 @@ def build_parser() -> argparse.ArgumentParser:
         "query",
         nargs="*",
         metavar="QUERY",
-        help="initial fzf query (several words are joined with spaces)",
+        help="initial fzf query (several words are joined with spaces); without -r a "
+        "first word that looks like a path (/..., ./..., ../..., ~/..., '.', '..', "
+        "'~') is the root instead",
     )
     select.add_argument(
         "-r",
@@ -289,6 +296,8 @@ PATTERNS:
 EXAMPLES:
     cdf                       # search below the current directory
     cdf mydir                 # with the initial query "mydir"
+    cdf ~/projects mydir      # below ~/projects, with the query "mydir"
+    cdf ../..                 # below the grandparent directory
     cdf -d 3                  # at most 3 levels deep
     cdf --no-cycle            # do not wrap around at the ends of the list
     cdf -r ~/x --self last    # the '.' entry at the end of the list
@@ -297,6 +306,10 @@ EXAMPLES:
     cdf -i '*.git/*'          # include the .git subdirectories
 
 NOTES:
+    - Without -r, a first argument starting with /, ./, ../ or ~/ (or being
+      '.', '..' or '~') is the root; it is an error if it is not a directory.
+      Other arguments (some/path, .some, ..some) are the query. To search for
+      a leading slash, quote it as an fzf exact match: "'/src".
     - fd is used when installed, and then follows its own ignore rules
       (.gitignore, .fdignore); the built-in walk reads no ignore files.
     - Symbolic links to directories are followed.
@@ -429,8 +442,29 @@ def resolve_bool(cli: bool | None, env_name: str, config: dict[str, str], defaul
         ) from None
 
 
+def is_path_argument(word: str) -> bool:
+    return word in PATH_WORDS or word.startswith(PATH_PREFIXES)
+
+
+def logical_abspath(path: str) -> str:
+    """Make path absolute the way the shell's cd does: relative to $PWD, which
+    keeps the symbolic links used to get here, so that '..' goes back up the
+    same way. os.getcwd() is the fallback when $PWD is not this directory."""
+    cwd = os.environ.get("PWD", "")
+    try:
+        usable = os.path.isabs(cwd) and os.path.samefile(cwd, ".")
+    except OSError:
+        usable = False
+    return os.path.normpath(os.path.join(cwd if usable else os.getcwd(), path))
+
+
 def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settings:
-    root = os.path.expanduser(resolve(args.root, ENV_ROOT, config, "."))
+    words = list(args.query)
+    root_arg = args.root
+    if root_arg is None and words and is_path_argument(words[0]):
+        root_arg = words.pop(0)
+    root_text = os.path.expanduser(resolve(root_arg, ENV_ROOT, config, "."))
+    root = logical_abspath(root_text)
     depth_text = resolve(args.depth, ENV_DEPTH, config)
     if depth_text and not re.fullmatch(r"[1-9][0-9]*", depth_text):
         raise AppError(f"Invalid {ENV_DEPTH} value: '{depth_text}' (must be a positive integer)")
@@ -440,12 +474,12 @@ def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> Settin
             f"Invalid {ENV_SELF} value: '{self_entry}' (use {', '.join(SELF_POSITIONS)})"
         )
     if not Path(root).is_dir():
-        raise AppError(f"Not a directory: {root}")
+        raise AppError(f"Not a directory: {root_text}")
     return Settings(
         root=root,
         depth=int(depth_text) if depth_text else None,
         excludes=tuple(effective_excludes(args.exclude, args.include)),
-        query=" ".join(args.query),
+        query=" ".join(words),
         backend=args.backend,
         cycle=resolve_bool(args.cycle, ENV_CYCLE, config, False),
         self_entry=self_entry,
@@ -646,7 +680,7 @@ def cmd_select(args: argparse.Namespace) -> int:
     configure_logging(level)
 
     settings = resolve_settings(args, config)
-    root = os.path.abspath(settings.root)
+    root = settings.root
     log.info("Root: %s, depth: %s", root, settings.depth or "unlimited")
     log.info("Excluded: %s", ", ".join(settings.excludes) or "nothing")
 
