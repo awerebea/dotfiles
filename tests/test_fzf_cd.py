@@ -330,6 +330,67 @@ class TestSettings(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("Config file not found", r.stderr)
 
+    def test_path_argument_is_the_root(self) -> None:
+        def run(*args: str, cwd: Path, env: dict[str, str] | None = None):
+            env = {"FAKE_FZF_PICK": ".", "PWD": str(cwd), **(env or {})}
+            r = self.select(*args, cwd=cwd, env=env)
+            query = (self.fake_dir / "args").read_text().split("\n")
+            return r, [a for a in query if a.startswith("--query=")]
+
+        deep = self.tree / "a" / "b"
+        (self.home / "proj" / "sub").mkdir(parents=True)
+        for word, root in (
+            (str(self.tree), self.tree),
+            ("..", self.tree / "a"),
+            ("../..", self.tree),
+            ("../../", self.tree),
+            ("../../../tree/build", self.tree / "build"),
+            ("./c/..", deep),
+            ("~", self.home),
+            ("~/proj", self.home / "proj"),
+        ):
+            r, query = run(word, cwd=deep)
+            self.assertEqual(r.returncode, 0, (word, r.stderr))
+            if root != deep:  # the current directory gets no "." entry
+                self.assertEqual(r.stdout, f"{root}\n", word)
+            self.assertEqual(query, ["--query="], word)
+        # the remaining words are the query
+        r, query = run("..", "my", "query", cwd=deep)
+        self.assertEqual((r.stdout, query), (f"{self.tree}/a\n", ["--query=my query"]), r.stderr)
+        # a path argument wins over the environment
+        r, query = run("..", cwd=deep, env={"FZF_CD_ROOT": str(self.tree)})
+        self.assertEqual(r.stdout, f"{self.tree}/a\n", r.stderr)
+
+    def test_other_words_stay_a_query(self) -> None:
+        for words in (["a/b"], [".hid"], ["..x"], ["build/"], ["'/src"], ["x", "/tmp"]):
+            r = self.select(*words, cwd=self.tree, env={"FAKE_FZF_PICK": ""})
+            self.assertEqual(r.returncode, 0, (words, r.stderr))
+            args = (self.fake_dir / "args").read_text().split("\n")
+            self.assertIn(f"--query={' '.join(words)}", args)
+            self.assertEqual((self.fake_dir / "cwd").read_text().strip(), str(self.tree), words)
+        # with -r nothing is reinterpreted
+        r = self.select("-r", str(self.tree), "/src", env={"FAKE_FZF_PICK": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--query=/src", (self.fake_dir / "args").read_text().split("\n"))
+
+    def test_missing_path_argument_is_an_error(self) -> None:
+        for word in ("/no/such/dir", "./nope", "../nope"):
+            r = self.select(word, cwd=self.tree)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), word)
+            self.assertIn(f"Not a directory: {word}", r.stderr)
+        self.assertFalse((self.fake_dir / "args").exists())
+
+    def test_parent_follows_the_symlink_used_to_get_here(self) -> None:
+        link = self.root / "via"
+        link.symlink_to(self.tree / "a")
+        env = {"PWD": str(link), "FAKE_FZF_PICK": "."}
+        r = self.select("..", cwd=link, env=env)
+        self.assertEqual(r.stdout, f"{self.root}\n", r.stderr)  # as cd .. would
+        # a stale $PWD is ignored
+        env["PWD"] = str(self.home)
+        r = self.select("..", cwd=link, env=env)
+        self.assertEqual(r.stdout, f"{self.tree}\n", r.stderr)
+
     def test_self_entry_position(self) -> None:
         def items(*args: str, env: dict[str, str] | None = None) -> list[str]:
             r = self.select("-r", str(self.tree), *args, env={"FAKE_FZF_PICK": "", **(env or {})})

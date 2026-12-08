@@ -1059,6 +1059,8 @@ in `~/.cache/fzf-cd/` and regenerated when the program is newer, and sets
 cdf                          # pick a directory below the current one
 cdf infra                    # the same, with the initial query "infra"
 cdf -r ~/projects            # below ~/projects
+cdf ~/projects infra         # the same without -r, with the query "infra"
+cdf ../..                    # below the grandparent directory
 cdf -d 3                     # at most 3 levels deep
 cdf -e build -i build/dev    # exclude build, except build/dev
 cdf -i '*.git/*'             # bring back the .git subdirectories
@@ -1066,6 +1068,12 @@ cdf --no-cycle               # do not wrap around at the ends of the list
 cdf -r ~/x --self last       # the "." entry at the end of the list
 fzf-cd select -h             # every option
 ```
+
+Without `-r`, a first argument that looks like a path is the root: one that
+starts with `/`, `./`, `../` or `~/`, or is `.`, `..` or `~`. Only the shape
+decides, so such a path that is not a directory is an error. Everything else
+(`some/path`, `.some`, `..some`) is the fzf query. To search for a leading
+slash, quote it as an fzf exact match: `cdf "'/src"`.
 
 The `cdf` function starts fzf with `--cycle`, so the list wraps around at both
 ends; `cdf --no-cycle` turns that off. `FZF_CD_CYCLE` (true, false, yes, no, on,
