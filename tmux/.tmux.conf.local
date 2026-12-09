@@ -665,8 +665,9 @@ set -g @continuum-save-interval '15'
 
 set -g @plugin 'tmux-plugins/tmux-copycat'
 set -g @copycat_search ?
-# File search moved off C-f while tmux-fingers is on trial there (see the
-# tmux-thumbs section); remove this line to give C-f back to copycat
+# File search moved off C-f while tmux-thumbs sits there during the
+# tmux-fingers trial (see the tmux-thumbs section); remove this line to
+# give C-f back to copycat
 set -g @copycat_file_search 'C-M-f'
 # copycat binds a key for every @copycat_search_<key> option, so drop the one
 # an earlier load stored for C-f (a reload keeps it)
@@ -773,7 +774,8 @@ set -g @split-status-hide-bindkey '-n S-F12'        # [ M-d | -n F12 | ... ]
 %hidden RE_AWS_ID='\b(?:i|vol|sg|subnet|vpc|ami|snap|eni|igw|rtb|nat|acl|eipalloc|lt|tgw|pcx|vpce)-[0-9a-f]{8,17}\b'
 
 set -g @plugin 'fcsonline/tmux-thumbs'
-set -g @thumbs-key F
+# prefix + C-f during the tmux-fingers trial, which has prefix + F
+set -g @thumbs-key C-f
 set -g @thumbs-unique enabled
 set -g @thumbs-reverse enabled
 # thumbs replaces {} with an unquoted ${THUMB}, so {} is always written inside
@@ -804,20 +806,20 @@ set -g @thumbs-upcase-command 'tmux run-shell "cd \"#{pane_current_path}\" && \
   $TMUX_PLUGIN_MANAGER_PATH/tmux-open-nvim/scripts/ton \"\$(echo \"{}\" | sed -E \"s/ line ([0-9]+)/:\\1:/\")\""'
 
 # -- tmux-fingers, on trial next to tmux-thumbs -----------------------------
-# prefix + C-f starts fingers, prefix + F stays on thumbs; both use the hint
+# prefix + F starts fingers, prefix + C-f starts thumbs; both use the hint
 # patterns above. TPM clones only the source: pick "Download binary" in the
 # install wizard, which puts it in the plugin's bin/ and fetches a matching
 # one again whenever TPM updates the plugin. Avoid a brew install: a binary
 # on PATH takes precedence, falls behind plugin updates and makes the wizard
 # reappear on every load. The plugin's own bindings stay off, they would
 # also take prefix + J (resize-pane -D);
-# C-f is bound here instead, and copycat's file search moved to C-M-f.
+# F is bound here instead, and copycat's file search moved to C-M-f.
 # Hints: letter copies, Shift+letter opens in nvim (like thumbs uppercase),
 # Alt+letter pastes into the pane (the plugin's default Shift action),
 # Ctrl+letter opens with the OS (URLs in the browser), Tab selects several.
 set -g @plugin 'Morantron/tmux-fingers'
 set -g @fingers-enable-bindings 0
-bind C-f run-shell -b "#{@fingers-cli} start #{pane_id}"
+bind F run-shell -b "#{@fingers-cli} start #{pane_id}"
 # Custom patterns are tried in option-name order, so the numbers keep the
 # same order as @thumbs-regexp-N
 set -g @fingers-pattern-1-url "$RE_URL"
