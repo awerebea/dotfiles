@@ -33,7 +33,7 @@ readonly PROG_NAME="tmux-resurrect-save"
 readonly SCRIPT_NAME="${0##*/}"
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-readonly VERSION="0.1.0"
+readonly VERSION="0.2.0"
 
 # Short options that require a value (see expand_args)
 readonly VALUE_OPTS="wtsL"
@@ -42,7 +42,7 @@ readonly -a LONG_VALUE_OPTS=(--wake-grace --timeout --save-script --log-level)
 
 readonly DEFAULT_LOG_LEVEL="warning"
 readonly DEFAULT_WAKE_GRACE=300
-readonly DEFAULT_TIMEOUT=600
+readonly DEFAULT_TIMEOUT=120
 readonly STRATEGY_NAME="snapshot"
 readonly STRATEGY_SCRIPT="tmux-resurrect-ps-snapshot.sh"
 # Fixed under /tmp (like continuum's own lock) so that every caller, whatever
