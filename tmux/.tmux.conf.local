@@ -634,7 +634,24 @@ set -g @resurrect-strategy-nvim 'session'
 # binding. Move the plugin's own save key to an unused one and bind C-s to a
 # background (-b) save ourselves.
 set -g @resurrect-save 'M-F12'
-bind C-s run-shell -b '"${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}/tmux-resurrect/scripts/save.sh"'
+
+# Guarded saves (scripts/.local/bin/tmux-resurrect-save.sh): on a laptop the
+# autosave started by tmux-continuum can pile up across sleep/wake cycles, so
+# continuum is pointed at a wrapper that skips saves right after a wake,
+# allows a single save at a time, kills a hung one and takes one process
+# snapshot per save instead of a full `ps` per pane. Only used when the
+# script is installed (stow scripts); otherwise the stock save is kept.
+# resurrect sets @resurrect-save-script-path when the plugins are applied,
+# after this file is sourced, so it is cleared here and set again by a short
+# background poll once the plugin has set it.
+if-shell '[ -x "$HOME/.local/bin/tmux-resurrect-save.sh" ]' {
+  set -g @resurrect-save-command-strategy snapshot
+  set -gu @resurrect-save-script-path
+  run-shell -b 'i=0; while [ "$i" -lt 100 ]; do case "$(tmux show-option -gqv @resurrect-save-script-path)" in */tmux-resurrect/scripts/save.sh) tmux set-option -g @resurrect-save-script-path "$HOME/.local/bin/tmux-resurrect-save.sh"; exit 0;; esac; i=$((i + 1)); sleep 0.2; done'
+  bind C-s run-shell -b '"$HOME/.local/bin/tmux-resurrect-save.sh" --force'
+} {
+  bind C-s run-shell -b '"${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}/tmux-resurrect/scripts/save.sh"'
+}
 
 
 set -g @plugin 'tmux-plugins/tmux-continuum'
