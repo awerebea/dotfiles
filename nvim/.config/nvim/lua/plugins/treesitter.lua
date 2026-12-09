@@ -34,6 +34,7 @@ return {
         "rust",
         "svelte",
         "terraform",
+        "toml",
         "tsx",
         "typescript",
         "vim",
