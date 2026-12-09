@@ -805,9 +805,12 @@ set -g @thumbs-upcase-command 'tmux run-shell "cd \"#{pane_current_path}\" && \
 
 # -- tmux-fingers, on trial next to tmux-thumbs -----------------------------
 # prefix + C-f starts fingers, prefix + F stays on thumbs; both use the hint
-# patterns above. Install the binary with `brew install tmux-fingers` (same
-# version as the plugin, so its install wizard does not run). The plugin's
-# own bindings stay off, they would also take prefix + J (resize-pane -D);
+# patterns above. TPM clones only the source: pick "Download binary" in the
+# install wizard, which puts it in the plugin's bin/ and fetches a matching
+# one again whenever TPM updates the plugin. Avoid a brew install: a binary
+# on PATH takes precedence, falls behind plugin updates and makes the wizard
+# reappear on every load. The plugin's own bindings stay off, they would
+# also take prefix + J (resize-pane -D);
 # C-f is bound here instead, and copycat's file search moved to C-M-f.
 # Hints: letter copies, Shift+letter opens in nvim (like thumbs uppercase),
 # Alt+letter pastes into the pane (the plugin's default Shift action),
