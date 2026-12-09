@@ -78,8 +78,16 @@ return {
     },
   },  {
     "echasnovski/mini.splitjoin",
-    keys = { { "gS", mode = { "n", "x" }, desc = "Split/join arguments" } },
+    -- Visual gS only; normal gS belongs to treesj (lua/plugins/treesj.lua)
+    keys = {
+      {
+        "gS",
+        ":<C-u>lua MiniSplitjoin.toggle({ region = MiniSplitjoin.get_visual_region() })<CR>",
+        mode = "x",
+        desc = "Split/join selection (mini.splitjoin)",
+      },
+    },
     version = "*",
-    config = true,
+    opts = { mappings = { toggle = "", split = "", join = "" } },
   },
 }
