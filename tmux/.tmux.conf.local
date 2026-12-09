@@ -625,6 +625,10 @@ set -g @plugin 'tmux-plugins/tmux-resurrect'
 if-shell '[ $(uname -s) = Linux ]' {
   set -g @resurrect-hook-post-save-all 'eval $(xdotool getwindowgeometry --shell $WINDOWID); echo 0,$X,$Y,$WIDTH,$HEIGHT > $HOME/.tmux/resurrect/geometry'
   set -g @resurrect-hook-pre-restore-all 'wmctrl -i -r $WINDOWID -e $(cat $HOME/.local/share/tmux/resurrect/geometry)'
+} {
+  # a reload does not drop options the server already holds
+  set -gu @resurrect-hook-post-save-all
+  set -gu @resurrect-hook-pre-restore-all
 }
 # tmux resurrect. Restoring vim and neovim sessions
 set -g @resurrect-strategy-vim 'session'
