@@ -757,10 +757,12 @@ set -g @split-status-hide-bindkey '-n S-F12'        # [ M-d | -n F12 | ... ]
 # " line N"; no trailing dot or slash
 #   /etc/hosts, ~/.config/nvim, ../lib/x.py:12:5, src/main.rs:42, a/main.tf line 3
 %hidden RE_PATH='(?:[\w.~@$%+-]*[\w~@$%+-]|\.{1,2})?(?:/(?:[\w.~@$%+-]*[\w~@$%+-]|\.{1,2}))+(?::\d+(?::\d+)?| line \d+)?'
-# file name with a dot, dotfiles included, with the same line suffixes;
-# the name before the extension needs a letter, so 1.5x or 3.14 do not match
-#   .tmux.conf.local, .bashrc, README.md, archive.tar.gz, main.tf line 8
-%hidden RE_FILE='(?:[\w@$%+~-]*[A-Za-z][\w@$%+~-]*(?:\.[\w@$%+~-]+)*\.[\w-]*[A-Za-z][\w-]*|\.[A-Za-z_][\w@$%+~-]*(?:\.[\w@$%+~-]+)*)(?::\d+(?::\d+)?| line \d+)?'
+# file name with an extension, optionally hidden, with the same line
+# suffixes. A lone dotfile (.git, .bashrc) is a one-word name like src and
+# is not matched, nor are ls permissions (.rw-r--r--); in a path it is. The
+# name before the extension needs a letter, so 1.5x or 3.14 do not match
+#   .tmux.conf.local, .rustfmt.toml, README.md, archive.tar.gz, main.tf line 8
+%hidden RE_FILE='\.?[\w@$%+~-]*[A-Za-z][\w@$%+~-]*(?:\.[\w@$%+~-]+)*\.[\w-]*[A-Za-z][\w-]*(?::\d+(?::\d+)?| line \d+)?'
 # dates: ISO 8601, git/date default and RFC 2822
 #   2026-12-08, 2026-12-08T19:04:31Z, Tue Dec  8 19:04:31 EST 2026,
 #   Tue Dec 8 18:47:50 2026 -0500, Tue, 8 Dec 2026 19:04:31 -0500
