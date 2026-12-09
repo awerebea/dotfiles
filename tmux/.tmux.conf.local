@@ -665,6 +665,12 @@ set -g @continuum-save-interval '15'
 
 set -g @plugin 'tmux-plugins/tmux-copycat'
 set -g @copycat_search ?
+# File search moved off C-f while tmux-fingers is on trial there (see the
+# tmux-thumbs section); remove this line to give C-f back to copycat
+set -g @copycat_file_search 'C-M-f'
+# copycat binds a key for every @copycat_search_<key> option, so drop the one
+# an earlier load stored for C-f (a reload keeps it)
+set -gu @copycat_search_C-f
 # Predefined searches (start "copycat mode" and jump to first match):
 #   Prefix + Ctrl-f   → simple file search
 #   Prefix + Ctrl-g   → jump over git status files (best used after `git status`)
@@ -734,46 +740,91 @@ set -g @split-status-hide-bindkey '-n S-F12'        # [ M-d | -n F12 | ... ]
 # define yourself just like bind-key, default: M-d
 
 
+# -- hint patterns, shared by tmux-thumbs and tmux-fingers -------------------
+# Both plugins pick, per line, the match that starts leftmost; on a tie the
+# earlier pattern wins (custom patterns come before the built-in ones). The
+# patterns hold no capturing groups: thumbs would copy the group instead of
+# the whole match. A double quote is written as \x22 and a single quote as
+# \x27: thumbs silently drops any @thumbs-regexp value that contains a ".
+#
+# url: scheme URLs and scp-style git remotes, without trailing punctuation
+#   https://github.com/o/r/pull/1?tab=files#diff, git@github.com:o/r.git
+%hidden RE_URL='(?:(?:https?|ftp|file|ssh|git|wss?)://[^\s<>\x22\x27`]*[^\s<>\x22\x27`.,;:!?)\]}]|git@[\w.-]+:[\w./~-]*[\w~-])'
+# Terraform address with an index (without one, path/file below match it)
+#   module.vpc.aws_subnet.private["us-east-1a"]
+%hidden RE_TF_ADDR='(?:[\w-]+\.)+[\w-]+\[[^\]\s]+\](?:\.[\w-]+(?:\[[^\]\s]+\])?)*'
+# path: absolute, ~/, ./, ../ or relative, with optional :line[:col] or
+# " line N"; no trailing dot or slash
+#   /etc/hosts, ~/.config/nvim, ../lib/x.py:12:5, src/main.rs:42, a/main.tf line 3
+%hidden RE_PATH='(?:[\w.~@$%+-]*[\w~@$%+-]|\.{1,2})?(?:/(?:[\w.~@$%+-]*[\w~@$%+-]|\.{1,2}))+(?::\d+(?::\d+)?| line \d+)?'
+# file name with a dot, dotfiles included, with the same line suffixes;
+# the name before the extension needs a letter, so 1.5x or 3.14 do not match
+#   .tmux.conf.local, .bashrc, README.md, archive.tar.gz, main.tf line 8
+%hidden RE_FILE='(?:[\w@$%+~-]*[A-Za-z][\w@$%+~-]*(?:\.[\w@$%+~-]+)*\.[\w-]*[A-Za-z][\w-]*|\.[A-Za-z_][\w@$%+~-]*(?:\.[\w@$%+~-]+)*)(?::\d+(?::\d+)?| line \d+)?'
+# dates: ISO 8601, git/date default and RFC 2822
+#   2026-12-08, 2026-12-08T19:04:31Z, Tue Dec  8 19:04:31 EST 2026,
+#   Tue Dec 8 18:47:50 2026 -0500, Tue, 8 Dec 2026 19:04:31 -0500
+%hidden RE_DATE='(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z| ?[+-]\d{2}:?\d{2})?)?|[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2}(?: [A-Z]{2,5})? \d{4}(?: [+-]\d{4})?|[A-Z][a-z]{2}, \d{1,2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2}(?: [+-]\d{4}| GMT)?)'
+# AWS ARN: arn:aws:iam::123456789012:role/deploy
+%hidden RE_ARN='arn:aws[\w-]*:[\w-]+:[\w-]*:\d{0,12}:[^\s\x22\x27,;)\]}]*[^\s\x22\x27,;.)\]}]'
+# AWS resource ids: i-0abc123def4567890, sg-0123abcd, subnet-..., vpc-...
+%hidden RE_AWS_ID='\b(?:i|vol|sg|subnet|vpc|ami|snap|eni|igw|rtb|nat|acl|eipalloc|lt|tgw|pcx|vpce)-[0-9a-f]{8,17}\b'
+
 set -g @plugin 'fcsonline/tmux-thumbs'
 set -g @thumbs-key F
 set -g @thumbs-unique enabled
 set -g @thumbs-reverse enabled
+# thumbs replaces {} with an unquoted ${THUMB}, so {} is always written inside
+# double quotes: unquoted, a match with spaces (a date, "main.tf line 8")
+# broke `tmux set-buffer` and collapsed repeated spaces. display-message -l
+# prints the match literally, without format expansion (#ff0000, #{...}).
 if-shell '[ $(uname -s) = Linux ]' {
-  set -g @thumbs-command 'echo -n {} | xclip -selection clipboard && \
-    tmux set-buffer -- {} && tmux display-message "Copied {}"'
-  set -g @thumbs-multi-command 'echo -n {} | xclip -selection clipboard && \
+  set -g @thumbs-command 'printf %s "{}" | xclip -selection clipboard && \
+    tmux set-buffer -- "{}" && tmux display-message -l "Copied {}"'
+  set -g @thumbs-multi-command 'printf %s "{}" | xclip -selection clipboard && \
     tmux set-buffer -- "{}" && tmux display-message "Copied multiple items!"'
 } {
-  set -g @thumbs-command 'echo -n {} | \
-    pbcopy && tmux set-buffer -- {} && tmux display-message "Copied {}"'
-  set -g @thumbs-multi-command 'echo -n {} | pbcopy && tmux set-buffer -- "{}" && \
-    tmux display-message "Copied multiple items!"'
+  set -g @thumbs-command 'printf %s "{}" | pbcopy && \
+    tmux set-buffer -- "{}" && tmux display-message -l "Copied {}"'
+  set -g @thumbs-multi-command 'printf %s "{}" | pbcopy && \
+    tmux set-buffer -- "{}" && tmux display-message "Copied multiple items!"'
 }
-# -------------------------
-# 1. Absolute/home/relative paths with prefixes (with or without extension)
-# Matches: ~/.local/foobar/baz, ../src/main.py:12:34, ~/project/lib/utils.js:5:15
-set -g @thumbs-regexp-1 '(?:\.{1,2}|~)?/[\w.~@$-]+(?:/[\w.~@$-]+)*(?:\.[\w]+)?(?::\d+:\d+| line \d+)?'
-# -------------------------
-# 2. Relative paths without prefix (with or without extension)
-# Matches: foobar/baz:8:5, src/main.py:12:34, modules/redis/main.tf
-set -g @thumbs-regexp-2 '[\w.~@$-]+(?:/[\w.~@$-]+)+(?:\.[\w]+)?(?::\d+:\d+| line \d+)?'
-# -------------------------
-# 3. Simple filenames with extension (with optional line numbers)
-# Matches: foo.txt, main.tf, foo.txt:12:34, main.tf line 8
-set -g @thumbs-regexp-3 '\b[\w.~@$-]*[a-zA-Z][\w.~@$-]*\.[\w]+(?::\d+:\d+| line \d+)?\b'
-# -------------------------
-# 4. URLs with optional file path and extension
-# Matches: https://example.com/file.js, http://host/path/to/file.txt
-set -g @thumbs-regexp-4 'https?://[\w./~@$-]+\.[\w]+'
-# -------------------------
-# 5. Git log date/time formats (single segment)
-# Matches ISO and human-readable git dates with optional TZ
-# Matches: 2025-10-26 14:47:22, Sun Oct 26 09:48:48 2025, Sun Oct 26 09:48:48 2025 -0400
-set -g @thumbs-regexp-5 '(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})|(?:[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}(?: [+-]\d{4})?)'
+set -g @thumbs-regexp-1 "$RE_URL"
+set -g @thumbs-regexp-2 "$RE_TF_ADDR"
+set -g @thumbs-regexp-3 "$RE_PATH"
+set -g @thumbs-regexp-4 "$RE_FILE"
+set -g @thumbs-regexp-5 "$RE_DATE"
+set -g @thumbs-regexp-6 "$RE_ARN"
+set -g @thumbs-regexp-7 "$RE_AWS_ID"
 
 # Launches helper script on a upcase hint press
-set -g @thumbs-upcase-command 'tmux run-shell "cd #{pane_current_path} && \
+set -g @thumbs-upcase-command 'tmux run-shell "cd \"#{pane_current_path}\" && \
   $TMUX_PLUGIN_MANAGER_PATH/tmux-open-nvim/scripts/ton \"\$(echo \"{}\" | sed -E \"s/ line ([0-9]+)/:\\1:/\")\""'
+
+# -- tmux-fingers, on trial next to tmux-thumbs -----------------------------
+# prefix + C-f starts fingers, prefix + F stays on thumbs; both use the hint
+# patterns above. Install the binary with `brew install tmux-fingers` (same
+# version as the plugin, so its install wizard does not run). The plugin's
+# own bindings stay off, they would also take prefix + J (resize-pane -D);
+# C-f is bound here instead, and copycat's file search moved to C-M-f.
+# Hints: letter copies, Shift+letter opens in nvim (like thumbs uppercase),
+# Alt+letter pastes into the pane (the plugin's default Shift action),
+# Ctrl+letter opens with the OS (URLs in the browser), Tab selects several.
+set -g @plugin 'Morantron/tmux-fingers'
+set -g @fingers-enable-bindings 0
+bind C-f run-shell -b "#{@fingers-cli} start #{pane_id}"
+# Custom patterns are tried in option-name order, so the numbers keep the
+# same order as @thumbs-regexp-N
+set -g @fingers-pattern-1-url "$RE_URL"
+set -g @fingers-pattern-2-tf-addr "$RE_TF_ADDR"
+set -g @fingers-pattern-3-path "$RE_PATH"
+set -g @fingers-pattern-4-file "$RE_FILE"
+set -g @fingers-pattern-5-date "$RE_DATE"
+set -g @fingers-pattern-6-arn "$RE_ARN"
+set -g @fingers-pattern-7-aws-id "$RE_AWS_ID"
+# Actions run in the pane's directory with the match on stdin
+set -g @fingers-shift-action "sh -c 'f=\$(sed -E \"s/ line ([0-9]+)/:\\\\1:/\"); exec \"\$TMUX_PLUGIN_MANAGER_PATH/tmux-open-nvim/scripts/ton\" \"\$f\"'"
+set -g @fingers-alt-action ':paste:'
 
 
 set -g @plugin 'sainnhe/tmux-fzf'
