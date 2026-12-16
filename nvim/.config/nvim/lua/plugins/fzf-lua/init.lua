@@ -19,16 +19,16 @@ return {
         -- Path does not exist, create the directory
         local success, err = uv.fs_mkdir(dir_path, 511) -- 511 is the decimal value of octal 0777
         if not success then
-          vim.api.nvim_err_writeln("Failed to create directory: " .. err)
+          vim.notify("Failed to create directory: " .. err, vim.log.levels.ERROR)
         else
-          vim.api.nvim_out_write("Directory created: " .. dir_path .. "\n")
+          vim.notify("Directory created: " .. dir_path)
         end
       elseif stat.type ~= "directory" then
         -- Path exists but is not a directory
-        vim.api.nvim_err_writeln("Path exists and is not a directory: " .. dir_path)
+        vim.notify("Path exists and is not a directory: " .. dir_path, vim.log.levels.ERROR)
       else
         -- Directory already exists
-        -- vim.api.nvim_out_write("Directory already exists: " .. dir_path .. "\n")
+        -- vim.notify("Directory already exists: " .. dir_path)
       end
     end
 

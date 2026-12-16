@@ -59,7 +59,7 @@ function M.delete_current_file()
 
   -- Delete the file
   vim.fn.delete(current_file) -- Delete the file
-  vim.api.nvim_out_write("Deleted file: " .. current_file .. "\n") -- Optional: Display a message
+  vim.notify("Deleted file: " .. current_file) -- Optional: Display a message
 end
 
 -- Switch to the recent project

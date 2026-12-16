@@ -54,7 +54,7 @@ return {
         local gs = package.loaded.gitsigns
         local function map(mode, l, r, opts)
           opts = opts or {}
-          opts.buffer = bufnr
+          opts.buf = bufnr
           vim.keymap.set(mode, l, r, opts)
         end
 
@@ -112,7 +112,7 @@ return {
   },
   {
     -- dims gitsigns gutter cells that difftastic considers formatting-only noise
-    -- requires difftastic (difft) 0.70/0.71 on PATH
+    -- requires difftastic (difft) 0.70-0.72 on PATH
     "janbuchar/difftsigns.nvim",
     dependencies = { "lewis6991/gitsigns.nvim" },
     event = "BufReadPre",
@@ -133,6 +133,8 @@ return {
       -- difft's default (3M) often gives up on heavily changed files after
       -- the same time a 5M run needs to succeed; costs more peak memory
       graph_limit = 5000000,
+      -- 0.72.0 added after checking the overlay; replaces the default list
+      difft_versions = { "0.70.0", "0.71.0", "0.72.0" },
     },
   },
   {

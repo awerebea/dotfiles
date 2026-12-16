@@ -494,7 +494,7 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
     vim.opt_local.errorformat:append("%f|%l col %c|%m")
     vim.bo[ev.buf].modifiable = true
     local function map(mode, lhs, rhs)
-      vim.keymap.set(mode, lhs, rhs, { buffer = ev.buf })
+      vim.keymap.set(mode, lhs, rhs, { buf = ev.buf })
     end
     -- Go to the previous location and stay in the quickfix window
     map("n", "K", ":cprev<CR>zz:cclose<CR>:botright copen<CR>")

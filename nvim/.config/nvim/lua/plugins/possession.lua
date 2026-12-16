@@ -24,7 +24,7 @@ return {
     local path_aliases = {}
     if vim.fn.filereadable(path_aliases_file) == 1 then
       path_aliases = vim.fn.json_decode(vim.fn.readfile(path_aliases_file))
-      vim.validate({ path_aliases = { path_aliases, "table" } })
+      vim.validate("path_aliases", path_aliases, "table")
     end
 
     ---@param str string
@@ -36,10 +36,8 @@ return {
 
     if next(path_aliases) ~= nil then
       for alias, path in pairs(path_aliases) do
-        vim.validate({
-          alias = { alias, "string" },
-          path = { path, "string" },
-        })
+        vim.validate("alias", alias, "string")
+        vim.validate("path", path, "string")
         -- normilize paths in home directory
         path = home_to_tilde(path)
         -- remove trailing path separators

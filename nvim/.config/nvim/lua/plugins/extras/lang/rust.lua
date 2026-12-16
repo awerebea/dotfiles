@@ -19,8 +19,8 @@ return {
             capabilities = require("plugins.lsp.utils").capabilities(),
             on_attach = function(_, buffer)
               -- stylua: ignore start
-              vim.keymap.set("n", "<leader>cR", function() vim.cmd.RustLsp("runnables") end, { buffer = buffer, desc = "Runnables" })
-              vim.keymap.set("n", "<leader>cl", vim.lsp.codelens.run, { buffer = buffer, desc = "Code Lens" })
+              vim.keymap.set("n", "<leader>cR", function() vim.cmd.RustLsp("runnables") end, { buf = buffer, desc = "Runnables" })
+              vim.keymap.set("n", "<leader>cl", vim.lsp.codelens.run, { buf = buffer, desc = "Code Lens" })
               -- stylua: ignore end
               -- refreshed by Neovim when the buffer changes
               vim.lsp.codelens.enable(true, { bufnr = buffer })
