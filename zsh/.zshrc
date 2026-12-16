@@ -588,6 +588,27 @@ if [[ "${commands[terraform]}" ]]; then
     export TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true
     unset tf_cache_path
     alias tfws="terraform workspace select"
+
+    # Override the oh-my-zsh terraform plugin helper (it only defines its own
+    # when none exists): `terraform workspace list` prints warnings (e.g.
+    # deprecated backend options) to stdout with ANSI colors, and the plugin
+    # offered every such line as a workspace. Keep only real list entries:
+    # "* name" (current) or "  name"; warning lines never match. The list
+    # shows the "*" mark of the current workspace; only the name is inserted.
+    __terraform_workspaces() {
+        local line
+        local -a workspaces displays
+        while IFS= read -r line; do
+            if [[ "$line" =~ '^([* ]) ([^[:space:]]+)$' ]]; then
+                workspaces+=("${match[2]}")
+                displays+=("${match[1]} ${match[2]}")
+            fi
+        done < <(terraform -chdir="${__chdir:-.}" workspace list 2>/dev/null)
+        compadd -l -d displays "$@" - "${workspaces[@]}"
+    }
+    # Keep terraform's order (default first, then by name). Otherwise zsh and
+    # fzf-tab sort by the displayed text and "* name" always ends up last.
+    zstyle ':completion:*:terraform-workspace-*:*' sort false
 fi
 
 if [[ "${commands[terragrunt]}" ]]; then
