@@ -828,8 +828,9 @@ The query matches the name and directory columns only.
 
 The view keys last until the picker closes; their defaults come from the
 options below. Dates sort newest first, names and directories A-Z, statuses
-open first; the sorted column is marked `v` or `^`. Sessions whose name matches
-the NAME argument are listed first.
+open first; the sorted column is marked with a down or up triangle (`v` or `^`
+where the locale is not UTF-8). Sessions whose name matches the NAME argument
+are listed first.
 
 #### Forking
 

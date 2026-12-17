@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import fcntl
 import json
+import locale
 import logging
 import re
 import os
@@ -49,7 +50,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -168,6 +169,10 @@ TEMP_FORK_SUFFIX = "-fork-tmp"
 # Natural order: newest first for dates; A-Z, open first otherwise
 DESCENDING_SORTS = {"active", "created"}
 STATUS_RANK = {"open": 0, "": 1, "hidden": 2}
+# The sorted column's mark: descending, ascending; ASCII where the terminal
+# cannot show the triangles (see unicode_ok)
+SORT_MARKS = ("\u25bc", "\u25b2")  # down and up triangles (▼ ▲)
+SORT_MARKS_ASCII = ("v", "^")
 PICKER_TITLES = {
     "resume": "Resume Claude Session",
     "manage": "Manage Claude Sessions",
@@ -1127,6 +1132,19 @@ def colors_on() -> bool:
     return COLOR.mode == "always"
 
 
+def unicode_ok(stream: TextIO) -> bool:
+    """Whether `stream` can show SORT_MARKS: both its encoding and the
+    locale's character set, which tells what the terminal is set up for
+    (Python's UTF-8 mode makes the stream UTF-8 even in the C locale)."""
+    encodings = (getattr(stream, "encoding", None), locale.nl_langinfo(locale.CODESET))
+    try:
+        for encoding in encodings:
+            "".join(SORT_MARKS).encode(encoding or "ascii")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
 def paint(text: str, color: str) -> str:
     return f"{color}{text}{COLOR_RESET}" if colors_on() and text and color else text
 
@@ -1286,6 +1304,7 @@ def session_rows(
     view: View,
     long: bool = False,
     first: frozenset[str] = frozenset(),
+    unicode: bool = False,
 ) -> tuple[str, list[tuple[str, list[str]]]]:
     """Column header and (session ID, padded colored cells) per session, in
     view.sort order; columns are two spaces apart.
@@ -1293,7 +1312,7 @@ def session_rows(
     Named sessions show as [name], unnamed ones as (short ID), the way
     fzf-git-branches shows local and remote branches. `long` adds the full
     session ID and the registration time. The sorted column's header is
-    marked "^" (ascending) or "v" (descending).
+    marked with SORT_MARKS, or SORT_MARKS_ASCII unless `unicode`.
     """
     order = sort_sessions(sessions, view, first)
     dates = view.date_columns()
@@ -1316,7 +1335,8 @@ def session_rows(
         "title": "AI title",
     }
     descending = (view.sort in DESCENDING_SORTS) != view.reverse
-    titles[view.sort] += " v" if descending else " ^"
+    down, up = SORT_MARKS if unicode else SORT_MARKS_ASCII
+    titles[view.sort] += f" {down if descending else up}"
     header = [titles[column] for column in columns]
     # Cells are (plain, colored) text; the plain text sets the column widths
     table: list[list[tuple[str, str]]] = []
@@ -1404,7 +1424,10 @@ def run_fzf(
     if fzf is None:
         raise AppError("fzf not found")
     keys, purpose, multi = mode.keys, mode.purpose, mode.multi
-    columns, rows = session_rows(sessions, view, first=mode.first)
+    # fzf draws on the terminal stderr is attached to
+    columns, rows = session_rows(
+        sessions, view, first=mode.first, unicode=unicode_ok(sys.stderr)
+    )
     actions = mode.actions()
     hints = ", ".join(f"{keys[action]}:{action}" for action in actions)
     hints += ", ctrl-t:toggle+down, ctrl-y:accept" if multi else ", ctrl-y:accept"
@@ -2257,7 +2280,12 @@ def cmd_list(args: argparse.Namespace) -> int:
             "or use -a/--all)"
         )
         return 0
-    header, rows = session_rows(sessions, view_of(args, config), long=args.long)
+    header, rows = session_rows(
+        sessions,
+        view_of(args, config),
+        long=args.long,
+        unicode=unicode_ok(sys.stdout),
+    )
     # The header is for people: in a terminal, or with --color=always
     if sys.stdout.isatty() or COLOR.mode == "always":
         echo(paint(header, COLOR_BOLD), sys.stdout)
