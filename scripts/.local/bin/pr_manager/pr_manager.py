@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Pull request manager for the example-org GitHub organization.
+Pull request manager for a GitHub organization (-O/--org or PR_MANAGER_ORG;
+default: example-org).
 
 Finds, lists and merges pull requests across all repositories of the
 organization, using a local JSON cache so that listing does not need to ask
@@ -145,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -159,7 +160,8 @@ ENV_CONFIG = "PR_MANAGER_CONFIG"
 # includes the more severe ones. -v is the same as --log-level info.
 LOG_LEVELS = ("error", "warning", "info", "debug")
 
-GITHUB_ORGANIZATION = "example-org"
+# The organization used unless -O/--org or PR_MANAGER_ORG names another
+DEFAULT_ORGANIZATION = "example-org"
 GITHUB_API = "https://api.github.com"
 GITHUB_TOKEN_ENV = "GITHUB_PAT"
 GITHUB_TOKEN_FILE_ENV = f"FILE__{GITHUB_TOKEN_ENV}"
@@ -336,7 +338,7 @@ SETTINGS = (
         LOG_LEVELS,
     ),
     Setting("PR_MANAGER_UPDATE", "update", "choice", "lazy", "--update", UPDATE_MODES),
-    Setting("PR_MANAGER_ORG", "org", "str", GITHUB_ORGANIZATION, "--org"),
+    Setting("PR_MANAGER_ORG", "org", "str", DEFAULT_ORGANIZATION, "--org"),
     Setting("PR_MANAGER_CACHE_FILE", "cache_file", "str", "", "--cache-file"),
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
     Setting("PR_MANAGER_DELAY", "delay", "int", DEFAULT_DELAY, "--delay"),
@@ -600,7 +602,7 @@ def show_config(
                 f"{paint(source, COLOR_BLUE)}  {paint(action.label, COLOR_DIM)}"
             )
     cache = cache_file_path(
-        values.get("cache_file", ""), values.get("org", GITHUB_ORGANIZATION)
+        values.get("cache_file", ""), values.get("org", DEFAULT_ORGANIZATION)
     )
     print(f"\n{paint('Runtime', COLOR_BOLD)}")
     runtime = [
@@ -3660,7 +3662,7 @@ def common_options() -> HelpParser:
         dest="org",
         metavar="ORG",
         help=(
-            f"GitHub organization (env: PR_MANAGER_ORG, default: {GITHUB_ORGANIZATION})"
+            f"GitHub organization (env: PR_MANAGER_ORG, default: {DEFAULT_ORGANIZATION})"
         ),
     )
     common.add_argument(
@@ -3851,8 +3853,8 @@ def build_parser(
             f"or {GITHUB_TOKEN_ENV} (also as config file keys)."
         ),
         **command_kwargs(
-            f"List, browse and merge pull requests across the {GITHUB_ORGANIZATION} "
-            "GitHub organization."
+            "List, browse and merge pull requests across the repositories of a GitHub "
+            f"organization (-O/--org or PR_MANAGER_ORG; default: {DEFAULT_ORGANIZATION})."
         ),
     )
     add_version(parser)
