@@ -150,7 +150,10 @@ class FakeClient:
             else "MERGED"
             if "is:merged" in query
             else "CLOSED"
+            if "is:closed" in query
+            else ""
         )
+        since = re.search(r"updated:>=(\S+)", query)
         author = re.search(r"author:(\S+)", query)
         window = re.search(r"created:(\S+)\.\.(\S+)", query)
         found = []
@@ -159,7 +162,9 @@ class FakeClient:
                 continue
             for node in nodes:
                 login = node["author"]["login"]
-                if node["state"] != state:
+                if state and node["state"] != state:
+                    continue
+                if since and node.get("updatedAt", node["createdAt"]) < since[1]:
                     continue
                 # a bot is searched for as app/NAME, a person as NAME
                 wanted = f"app/{login}" if login in self.bots else login
@@ -1525,6 +1530,106 @@ class RateLimitedScanTests(IsolatedTestCase):
         self.assertEqual(self.client.stopped, "Interrupted")
 
 
+class IncrementalTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [node(1, "First"), node(2, "Old merged", state="MERGED")],
+            "web": [node(3, "Third", author={"login": "bob"})],
+        }
+
+    def numbers(self) -> dict[int, str]:
+        return {
+            pr["number"]: pr["state"]
+            for entry in self.cache()["repos"].values()
+            for pr in entry["prs"]
+        }
+
+    def age_cache(self, moment: str) -> None:
+        cache = self.cache()
+        for entry in cache["repos"].values():
+            entry["full_at"] = moment
+        self.cache_file.write_text(json.dumps(cache), encoding="utf-8")
+
+    def moments(self) -> set[str]:
+        return {e["full_at"] for e in self.cache()["repos"].values()}
+
+    def collect(self) -> None:
+        code, out, err = run_main("sync", "-s", "all", "-N")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Everything is collected", out)
+        self.client.calls.clear()
+
+    def test_needs_everything_collected_once(self) -> None:
+        run_main("sync")
+        code, _, err = run_main("sync", "--incremental")
+        self.assertEqual(code, 1)
+        self.assertIn("pr-manager sync -s all -N -w 4", err)
+        # scanned for the states one by one does not count
+        run_main("sync", "-s", "closed,merged")
+        self.assertFalse(self.cache().get("complete"))
+        self.collect()
+
+    def test_updates_only_what_changed(self) -> None:
+        self.collect()
+        self.age_cache("2026-06-01T00:00:00Z")
+        later = "2026-06-02T00:00:00Z"
+        self.client.repos["api"][0].update(state="MERGED", updatedAt=later)
+        self.client.repos["web"].append(node(4, "New", updatedAt=later))
+        self.client.repos["fresh"] = [node(5, "Old one", state="CLOSED")]
+        # -U of one author does the same, for everyone
+        code, out, err = run_main("list", "-U", "-a", "me")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Scanning 1 new repositories", out)
+        self.assertEqual(
+            self.numbers(),
+            {1: "merged", 2: "merged", 3: "open", 4: "open", 5: "closed"},
+        )
+        searches = [c[1] for c in self.client.calls if c[0] == "SEARCH"]
+        self.assertTrue(any("updated:>=2026-05-31T23:00:00Z" in q for q in searches))
+        scans = [c[1] for c in self.client.calls if c[0] == "GRAPHQL"]
+        self.assertEqual(scans, ["fresh"])
+        self.assertNotIn("2026-06-01T00:00:00Z", self.moments())
+
+    def test_failed_update_keeps_the_saved_time(self) -> None:
+        self.collect()
+        self.age_cache("2026-06-01T00:00:00Z")
+        self.client.search_error = "boom"
+        self.assertEqual(run_main("sync", "--incremental")[0], 1)
+        self.assertEqual(self.moments(), {"2026-06-01T00:00:00Z"})
+        self.assertEqual(self.numbers(), {1: "open", 2: "merged", 3: "open"})
+
+    def test_since_moves_the_saved_time_only_without_a_gap(self) -> None:
+        self.collect()
+        self.age_cache("2026-06-01T00:00:00Z")
+        with mock.patch.object(pm, "now_iso", return_value="2026-07-01T00:00:00Z"):
+            _, out, _ = run_main("sync", "--since", "2026-06-15")
+            self.assertIn("were not looked at", out)
+            self.assertEqual(self.moments(), {"2026-06-01T00:00:00Z"})
+            run_main("sync", "--since", "05/15/2026")
+        self.assertEqual(self.moments(), {"2026-07-01T00:00:00Z"})
+        code, _, err = run_main("sync", "--since", "1d", "-r", "api")
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be combined", err)
+
+    def test_parse_since(self) -> None:
+        same = {pm.parse_since(v) for v in ("2026-01-28", "2026.01.28", "01/28/2026")}
+        self.assertEqual(len(same), 1)
+        now = pm.datetime.now(pm.timezone.utc)
+        for value, days in (("1d", 1), ("2w", 14), ("3mo", 93), ("1y", 366)):
+            ago = now - pm.datetime.strptime(
+                pm.parse_since(value), "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=pm.timezone.utc)
+            self.assertEqual(round(ago.total_seconds() / 86400), days)
+        with self.assertRaisesRegex(pm.AppError, "months are 'mo'"):
+            pm.parse_since("3m")
+        with self.assertRaisesRegex(pm.AppError, "future"):
+            pm.parse_since("2999-01-01")
+        for value in ("28/01/2026", "x", "", "9999y"):
+            with self.assertRaises(pm.AppError):
+                pm.parse_since(value)
+
+
 @dataclasses.dataclass
 class Picker:
     """What a fake fzf session of manage saw: its command line and input,
@@ -2082,6 +2187,42 @@ class ManageTests(IsolatedTestCase):
         cache = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(set(cache["repos"]), {"api", "web"})
         self.assertEqual(cache["active"], ["api", "web"])
+
+    def first_start(self, *argv: str, keys: str = "") -> tuple[str, Picker]:
+        self.cache_file.unlink(missing_ok=True)
+        self.client.repos["web"][0]["state"] = "MERGED"
+        with mock.patch.object(sys.stdin, "isatty", return_value=True):
+            code, out, err, picker = self.manage(*argv, keys=keys)
+        self.assertEqual(code, 0, err)
+        return out, picker
+
+    def test_first_start_offers_to_collect_everything(self) -> None:
+        out, picker = self.first_start(keys="y")
+        self.assertIn("pr-manager sync -s all -N -w 4", out)
+        self.assertTrue(self.cache()["complete"])
+        self.assertIn("api#1", picker.input)
+        # declined: only the starting view, and it is not asked again
+        out, picker = self.first_start(keys="n")
+        self.assertNotIn("complete", self.cache())
+        self.assertIn("api#1", picker.input)
+        self.assertEqual(self.cache()["repos"].keys(), {"api"})
+        self.assertNotIn("No cached data", self.manage()[1])
+        _, picker = self.first_start(keys="q")
+        self.assertEqual(picker.command, [])
+
+    def test_first_start_only_hints_when_it_cannot_ask(self) -> None:
+        for option in ("-I", "-x"):
+            argv = (option, "-a", "me")
+            out, picker = self.first_start(*argv)  # no key is read
+            self.assertIn("pr-manager sync -s all -N -w 4", out)
+            self.assertTrue(picker.command)
+
+    def test_interrupted_collection_says_how_to_continue(self) -> None:
+        run_main("list")  # learns the owner of the token
+        with mock.patch.object(pm, "scan_repositories", side_effect=KeyboardInterrupt):
+            _, picker = self.first_start("-a", "me", keys="y\r")
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("Collection interrupted. Continue it with:", header)
 
     def test_statistics_of_the_cache(self) -> None:
         _, _, _, picker = self.manage("-t", "nothing", actions=(("stats",),))

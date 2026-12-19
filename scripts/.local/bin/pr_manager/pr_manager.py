@@ -148,7 +148,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.11.0"
+__version__ = "2.12.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -182,7 +182,9 @@ REQUEST_TIMEOUT = 30
 LIMIT_PAUSE = 60
 LIMIT_PAUSE_MAX = 300
 LIMIT_PAUSES = 3
+LIMIT_PAUSES_LONG = 10  # for collecting everything, which is worth waiting for
 LIMIT_SPACING = 0.5
+LIMIT_SPACING_MAX = 8.0
 LIMIT_BODY_MAX = 4096  # a refusal is a short answer; larger ones are data
 RESUME_WORKERS = 4  # concurrency suggested for continuing a throttled scan
 # The cache is saved after this many scanned repositories (and at the end)
@@ -196,6 +198,13 @@ SEARCH_LIMIT = 1000
 # request), answering 502
 SEARCH_PAGE = 25
 SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
+# An incremental update looks back this much further than the last one: GitHub's
+# search index lags behind, and the clocks may differ
+INCREMENTAL_OVERLAP = timedelta(hours=1)
+SINCE_DATES = ("%Y-%m-%d", "%Y.%m.%d", "%m/%d/%Y")
+# Days per unit of --since; months and years are the longest ones, so that a
+# period never falls short
+SINCE_UNITS = {"d": 1, "w": 7, "mo": 31, "y": 366}
 # New repositories are named in the sync summary up to this many
 NEW_NAMES_SHOWN = 5
 # Pull requests refreshed by number in one GraphQL query
@@ -740,6 +749,36 @@ def parse_states(values: Sequence[str] | None) -> list[str]:
     return states or ["open"]
 
 
+def parse_since(value: str) -> str:
+    """
+    The moment (UTC, ISO 8601) a --since value means: a date (2026-11-28,
+    2026.11.28 or 11/28/2026; its start in local time) or a period back from
+    now (1d, 2w, 3mo, 1y).
+
+    Raises:
+        AppError: If it is neither, or in the future
+    """
+    text = value.strip().lower()
+    now = datetime.now(timezone.utc)  # noqa: UP017
+    moment: datetime | None = None
+    period = re.fullmatch(r"(\d{1,4})(d|w|mo|y)", text)
+    if period:
+        with contextlib.suppress(OverflowError):
+            moment = now - timedelta(days=int(period[1]) * SINCE_UNITS[period[2]])
+    for form in SINCE_DATES:
+        with contextlib.suppress(ValueError, OverflowError):
+            moment = datetime.strptime(text, form).astimezone()
+    if moment is None:
+        hint = "; months are 'mo'" if re.fullmatch(r"\d+m", text) else ""
+        raise AppError(
+            f"Invalid --since '{value}' (use a date such as 2026-11-28, 2026.11.28 "
+            f"or 11/28/2026, or a period such as 1d, 2w, 3mo or 1y{hint})"
+        )
+    if moment > now:
+        raise AppError(f"--since '{value}' is in the future")
+    return iso_z(moment)
+
+
 def parse_limit(spec: str | None) -> tuple[int, int | None]:
     """
     Parse -l/--limit: N (the first N repositories), N:M (repositories N+1 to
@@ -958,14 +997,14 @@ class Client:
         with self.lock:
             if self.stopped.is_set() or started < self.resume_at:
                 return
-            pause = LIMIT_PAUSE * 2**self.pauses
+            pause = min(LIMIT_PAUSE * 2**self.pauses, LIMIT_PAUSE_MAX)
             if retry_after.isdigit():
                 pause = max(int(retry_after), 1)
             self.pauses += 1
             give_up = self.pauses > self.max_pauses or pause > LIMIT_PAUSE_MAX
             if not give_up:
                 self.resume_at = self.next_start = time.monotonic() + pause
-                self.spacing = self.spacing * 2 or LIMIT_SPACING
+                self.spacing = min(self.spacing * 2 or LIMIT_SPACING, LIMIT_SPACING_MAX)
         if give_up:
             self.stop(f"GitHub is still limiting requests: {said}")
             return
@@ -1208,11 +1247,17 @@ def search_query(
     author: str | None,
     state: str,
     window: tuple[datetime, datetime] | None = None,
+    since: str = "",
 ) -> str:
     """The search text for the pull requests of an org's active (not archived)
-    repositories in a state, optionally of one author and created within a
-    time window."""
-    parts = [f"org:{org}", "is:pr", "archived:false", STATE_QUALIFIERS[state]]
+    repositories in a state (any when ''), optionally of one author, created
+    within a time window and changed since a moment."""
+    parts = [f"org:{org}", "is:pr", "archived:false"]
+    if state:
+        parts.append(STATE_QUALIFIERS[state])
+    if since:
+        # In this order a pull request that changes meanwhile moves no page
+        parts += [f"updated:>={since}", "sort:created-asc"]
     if author:
         parts.append(f"author:{author}")
     if window:
@@ -1263,9 +1308,11 @@ def search_all(
     author: str | None,
     state: str,
     on_progress: Callable[[int, int, int], None] | None = None,
+    since: str = "",
 ) -> list[tuple[str, dict[str, Any]]]:
     """
-    Every pull request of an org in a state (of one author, or of everyone).
+    Every pull request of an org in a state (any when ''), of one author or of
+    everyone, optionally only those changed since a moment.
     A query that matches more than GitHub returns is split into halves by
     creation time until every part fits. `on_progress` is told how many were
     found, how many there are in all and in how many repositories.
@@ -1282,7 +1329,7 @@ def search_all(
                 repos = {repo for repo, _ in (*found, *items)}
                 on_progress(base + len(items), total or count, len(repos))
 
-        query = search_query(org, author, state, window)
+        query = search_query(org, author, state, window, since)
         count, items = run_search(client, query, on_page=page)
         if window is None:
             total = count
@@ -1408,18 +1455,73 @@ def save_cache(path: Path, cache: dict[str, Any], touch: bool = True) -> None:
     logging.info("Saved the cache to %s", path)
 
 
+def needs_scan(cache: dict[str, Any], repo: str, states: Sequence[str]) -> bool:
+    """Whether a repository was not scanned for the states yet; all of them
+    must have been collected in one scan, whose time (`full_at`) is known."""
+    entry = cache["repos"].get(repo, {})
+    if set(states) == set(PR_STATES):
+        return not entry.get("full_at")
+    return not set(states) <= set(entry.get("states", []))
+
+
+def complete_since(cache: dict[str, Any]) -> str:
+    """The moment up to which every change is in the cache ('' when not
+    everything was collected yet)."""
+    if not cache.get("complete"):
+        return ""
+    moments = [e["full_at"] for e in cache["repos"].values() if e.get("full_at")]
+    return min(moments, default="")
+
+
+def mark_complete(cache: dict[str, Any]) -> bool:
+    """Record that everything was collected, if so; True when it is new."""
+    if cache.get("complete") or not cache["active"]:
+        return False
+    if any(needs_scan(cache, name, PR_STATES) for name in cache["active"]):
+        return False
+    cache["complete"] = True
+    return True
+
+
+def apply_changes(
+    cache: dict[str, Any],
+    opened: Sequence[tuple[str, dict[str, Any]]],
+    changed: Sequence[tuple[str, dict[str, Any]]],
+) -> None:
+    """Store all open pull requests (the cached open ones are replaced) and
+    the changed ones in any state, each once, in the cached repositories."""
+    by_repo: dict[str, dict[int, dict[str, Any]]] = {}
+    for repo, pr in (*opened, *changed):
+        by_repo.setdefault(repo, {})[pr["number"]] = pr
+    for name, entry in cache["repos"].items():
+        fresh = by_repo.get(name, {})
+        kept = [
+            pr
+            for pr in entry["prs"]
+            if pr["state"] != "open" and pr["number"] not in fresh
+        ]
+        entry["prs"] = kept + list(fresh.values())
+
+
 def apply_scan(
-    cache: dict[str, Any], repo: str, prs: list[dict[str, Any]], states: Sequence[str]
+    cache: dict[str, Any],
+    repo: str,
+    prs: list[dict[str, Any]],
+    states: Sequence[str],
+    started: str,
 ) -> None:
     """
     Store the pull requests found for a repository: the cached ones in the
     scanned states are replaced, so a PR that left a state (e.g. was merged)
-    disappears from it; PRs in other states are kept.
+    disappears from it; PRs in other states are kept. `started` is when the
+    scan began: later changes may be missing.
     """
     entry = cache["repos"].setdefault(repo, {"states": [], "prs": []})
     kept = [pr for pr in entry["prs"] if pr["state"] not in states]
     entry["prs"] = kept + prs
     entry["states"] = sorted(set(entry["states"]) | set(states))
+    if set(states) == set(PR_STATES):
+        entry["full_at"] = started
     entry["scanned_at"] = now_iso()
 
 
@@ -1895,6 +1997,18 @@ def resume_command(args: argparse.Namespace, states: Sequence[str]) -> str:
     return shlex.join(command)
 
 
+def everything_args(args: argparse.Namespace) -> argparse.Namespace:
+    """The arguments for collecting everything: every repository, and few
+    workers (unless given on the command line) to stay within GitHub's
+    limits."""
+    ns = argparse.Namespace(**vars(args))
+    ns.repo = ns.exclude_repo = ns.limit = None
+    ns.ignore_case = False
+    if "workers" not in args.given:
+        ns.workers = min(args.workers, RESUME_WORKERS)
+    return ns
+
+
 def coverage_gap(
     args: argparse.Namespace,
     cache: dict[str, Any],
@@ -1937,6 +2051,7 @@ def scan_repositories(
         RateLimitError: If GitHub stopped the scan; what was scanned is saved
     """
     failures: list[str] = []
+    started = now_iso()
     done = scanned = 0
     limit: RateLimitError | None = None
     try:
@@ -1954,7 +2069,7 @@ def scan_repositories(
                     try:
                         found = future.result()
                         logging.debug("%s: %s pull requests", name, len(found))
-                        apply_scan(cache, name, found, states)
+                        apply_scan(cache, name, found, states, started)
                         scanned += 1
                     except RateLimitError as exc:
                         limit = limit or exc
@@ -2050,16 +2165,16 @@ def sync_cache(
     Returns:
         The failures, one text per repository that could not be scanned
     """
+    started = now_iso()
+    if set(states) == set(PR_STATES):
+        client.max_pauses = LIMIT_PAUSES_LONG
     active = update_repositories(client, cache, args.org)
     scope = select_repositories(active, args)
     if new_only:
-        scope = [
-            n
-            for n in scope
-            if not set(states) <= set(cache["repos"].get(n, {}).get("states", []))
-        ]
+        scope = [n for n in scope if needs_scan(cache, n, states)]
     if not scope:
         print(f"{stamp()} Nothing to scan")
+        mark_complete(cache)
         save_cache(cache_file, cache)
         return []
 
@@ -2093,6 +2208,9 @@ def sync_cache(
     failures: list[str] = []
     if found is not None:
         apply_search(cache, None, states, found, active)
+        if set(states) == set(PR_STATES):
+            for name in active:
+                cache["repos"][name]["full_at"] = started
         save_cache(cache_file, cache)
     else:
         print(
@@ -2103,10 +2221,7 @@ def sync_cache(
             failures = scan_repositories(client, cache, cache_file, args, scope, states)
         except RateLimitError as exc:
             # -N goes on only where something was never scanned for the states
-            left = any(
-                not set(states) <= set(cache["repos"].get(n, {}).get("states", []))
-                for n in scope
-            )
+            left = any(needs_scan(cache, n, states) for n in scope)
             how = f" with: {resume_command(args, states)}" if left else " by rerunning"
             raise RateLimitError(f"{exc}. Continue in a few minutes{how}") from exc
     total_prs = sum(len(e["prs"]) for e in cache["repos"].values())
@@ -2114,7 +2229,81 @@ def sync_cache(
         f"{stamp()} Collected {len(scope) - len(failures)} of {len(active)} active "
         f"repositories, {total_prs} pull requests cached in {cache_file}"
     )
+    if mark_complete(cache):
+        save_cache(cache_file, cache)
+        print(
+            f"{stamp()} Everything is collected; from now on full updates only ask "
+            "for what changed"
+        )
     return failures
+
+
+def update_incrementally(
+    client: Client,
+    cache: dict[str, Any],
+    cache_file: Path,
+    args: argparse.Namespace,
+    since: str = "",
+) -> list[str]:
+    """
+    Bring a complete cache up to date: search the pull requests of everyone,
+    in any state, that changed since the last such update (or since the given
+    moment) and all open ones, whose mergeability changes without counting as
+    a change. Repositories new to the cache are scanned completely.
+
+    Returns:
+        The failures, one text per new repository that could not be scanned
+
+    Raises:
+        AppError: If not everything was collected yet, or on an API failure
+    """
+    everything = everything_args(args)
+    point = complete_since(cache)
+    if not point:
+        raise AppError(
+            "An incremental update needs everything collected once; run: "
+            f"{resume_command(everything, PR_STATES)}"
+        )
+    started = now_iso()
+    active = update_repositories(client, cache, args.org)
+    if not active:
+        return []
+    last = datetime.strptime(point, "%Y-%m-%dT%H:%M:%SZ")
+    moment = since or iso_z(last - INCREMENTAL_OVERLAP)
+    print(f"{stamp()} Searching pull requests changed since {format_moment(moment)}")
+
+    def search(state: str, label: str, after: str) -> list[tuple[str, dict[str, Any]]]:
+        def progress(done: int, total: int, repos: int) -> None:
+            terminal_progress(done, total, search_label(label, repos))
+
+        try:
+            return search_all(client, args.org, None, state, progress, after)
+        finally:
+            end_progress()
+
+    # The changed ones last: their state wins
+    opened = search("open", "open", "")
+    changed = search("", "changed", moment)
+    apply_changes(cache, opened, changed)
+    mark_coverage(cache, "*", ["open"])
+    if moment <= point:
+        for entry in cache["repos"].values():
+            if entry.get("full_at"):
+                entry["full_at"] = started
+    save_cache(cache_file, cache)
+    print(
+        f"{stamp()} Updated {len(changed)} changed and {len(opened)} open pull requests"
+    )
+    if moment > point:
+        print(
+            f"{stamp()} Changes between {format_moment(point)} and then were not "
+            "looked at; the next update without --since will"
+        )
+    new = [name for name in active if needs_scan(cache, name, PR_STATES)]
+    if not new:
+        return []
+    print(f"{stamp()} Scanning {len(new)} new repositories")
+    return scan_repositories(client, cache, cache_file, everything, new, PR_STATES)
 
 
 @dataclass
@@ -2151,8 +2340,22 @@ def open_context(args: argparse.Namespace, mode: str, live: bool = False) -> Con
 def cmd_sync(args: argparse.Namespace) -> int:
     """Refresh the cache from GitHub."""
     states = parse_states(args.state)
+    since = parse_since(args.since) if args.since else ""
+    incremental = args.incremental or bool(since)
+    if incremental and any(
+        (args.state, args.new_only, args.repo, args.exclude_repo, args.limit)
+    ):
+        raise AppError(
+            "An incremental update covers all repositories and states; it cannot be "
+            "combined with -s, -N, -r, -e or -l"
+        )
     ctx = open_context(args, "full")
     assert ctx.client is not None
+    if incremental:
+        failed = update_incrementally(
+            ctx.client, ctx.cache, ctx.cache_file, args, since
+        )
+        return 1 if failed else 0
     failed = sync_cache(
         ctx.client, ctx.cache, ctx.cache_file, args, states, args.new_only
     )
@@ -2203,7 +2406,8 @@ def update_cache(
     Update the cache from GitHub as the mode says (lazy: refresh the pull
     requests that would be shown; quick: rescan the repositories that have
     known pull requests of the author, finding new ones; full: collect the
-    author's pull requests in every repository), recording a problem in `ctx`.
+    author's pull requests in every repository or, when everything was
+    collected before, what changed for everyone), recording a problem in `ctx`.
 
     Raises:
         AppError: On an API failure that stops the update
@@ -2241,6 +2445,8 @@ def update_cache(
         failures = scan_repositories(
             client, ctx.cache, ctx.cache_file, args, names, states
         )
+    elif ctx.cache.get("complete"):
+        failures = update_incrementally(client, ctx.cache, ctx.cache_file, args)
     elif author is None:
         failures = sync_cache(client, ctx.cache, ctx.cache_file, args, states, False)
     else:
@@ -3262,6 +3468,49 @@ def open_list_after_interrupt() -> bool:
         print()
 
 
+COLLECT_KEYS = {"y": "yes", "q": "quit", "\x1b": "quit", "\x04": "quit"}
+
+
+def offer_collection(args: argparse.Namespace, ctx: Context) -> str:
+    """
+    Without a cache file, offer to collect everything first: yes, no (only
+    the current view) or quit. Only the command is shown when nothing can be
+    asked or collected.
+    """
+    command = resume_command(everything_args(args), PR_STATES)
+    print(paint(f"No cached data for {args.org} yet.", COLOR_YELLOW_BOLD))
+    if args.no_input or ctx.client is None or not sys.stdin.isatty():
+        print(f"To collect all pull requests, run:\n  {command}")
+        return "no"
+    print(
+        "Collect all pull requests now (all authors; open, closed and merged)? It can "
+        "take a while;\nCtrl-C stops it and keeps what was collected. To do it later "
+        f"or to continue, run:\n  {command}"
+    )
+    hint = "[y]es / [N]o, only the current view / [q]uit"
+    return ask("Collect everything?", COLLECT_KEYS, hint)
+
+
+def collect_everything(args: argparse.Namespace, ctx: Context) -> None:
+    """Collect the pull requests of everyone in all states, recording a
+    problem in `ctx`."""
+    assert ctx.client is not None
+    try:
+        failures = sync_cache(
+            ctx.client,
+            ctx.cache,
+            ctx.cache_file,
+            everything_args(args),
+            PR_STATES,
+            True,
+        )
+    except AppError as exc:
+        ctx.problem = str(exc)
+    else:
+        if failures:
+            ctx.problem = f"{len(failures)} repositories could not be scanned"
+
+
 @contextlib.contextmanager
 def interrupts_left_to_children() -> Iterator[None]:
     """
@@ -3282,12 +3531,22 @@ def cmd_manage(args: argparse.Namespace) -> int:
     view = initial_view(args, load_saved_view() if args.save_view else None)
     ctx = open_context(args, args.update)
     message = ""
+    mode = args.update
+    collecting = False
+    if not ctx.cache_file.is_file():
+        answer = offer_collection(args, ctx)
+        if answer == "quit":
+            return 0
+        collecting = answer == "yes"
     # The update the mode asks for, for the starting view (as list does)
     try:
-        if args.update != "offline" and sys.stdout.isatty():
+        if collecting:
+            collect_everything(args, ctx)
+            mode = "offline"  # nothing newer to ask for
+        elif mode != "offline" and sys.stdout.isatty():
             hint = "Updating the starting view; Ctrl-C stops it to change the view"
             print(paint(hint, COLOR_DIM))
-        prepare_rows(view_args(args, view), ctx, view.states(), args.update)
+        prepare_rows(view_args(args, view), ctx, view.states(), mode)
     except KeyboardInterrupt as exc:
         # A second Ctrl-C while the first one was still stopping the update
         again = isinstance(exc.__context__, KeyboardInterrupt)
@@ -3298,6 +3557,12 @@ def cmd_manage(args: argparse.Namespace) -> int:
             "update it",
             COLOR_YELLOW_BOLD,
         )
+        if collecting:
+            rest = resume_command(everything_args(args), PR_STATES)
+            message = paint(
+                f"Collection interrupted. Continue it with:\n  {rest}",
+                COLOR_YELLOW_BOLD,
+            )
     if ctx.problem:
         message = paint(
             f"Could not update from GitHub: {ctx.problem}; the data may be stale",
@@ -3629,10 +3894,10 @@ def open_group(pr: dict[str, Any]) -> str:
     return "Ready to merge (approved)" if pr["status"] else "No review required"
 
 
-def render_stats(cache: dict[str, Any]) -> list[str]:
+def render_stats(cache: dict[str, Any], command: str) -> list[str]:
     """The statistics of the whole cache, whatever the view shows: when it was
     updated, the repositories, and the pull requests by state and, for the
-    open ones, by what they wait for."""
+    open ones, by what they wait for. `command` collects what is missing."""
     repos = cache["repos"]
     known = len({*cache["active"], *repos})
     prs = [pr for entry in repos.values() for pr in entry["prs"]]
@@ -3643,6 +3908,7 @@ def render_stats(cache: dict[str, Any]) -> list[str]:
     )
     everyone = cache["coverage"].get("*", {})
     updated = cache.get("updated_at") or ""
+    point = complete_since(cache)
     width = max(map(len, OPEN_GROUPS)) + 2
 
     def line(label: str, value: object, color: str = "", note: str = "") -> str:
@@ -3659,6 +3925,15 @@ def render_stats(cache: dict[str, Any]) -> list[str]:
             f"  {f'Last full {state} search':<{width}}{format_moment(everyone[state])}"
             for state in ("open", "merged", "closed")
             if everyone.get(state)
+        ),
+        *(
+            [f"  {'All changes included up to':<{width}}{format_moment(point)}"]
+            if point
+            else [
+                "",
+                "  Not everything is collected yet. To do it, run:",
+                f"    {command}",
+            ]
         ),
         "",
         paint("Repositories", COLOR_BOLD),
@@ -3983,7 +4258,9 @@ def manage_helper(argv: Sequence[str]) -> int:
         elif action == "filters":
             act_filters(session)
         elif action == "stats":
-            print("\n".join(render_stats(open_context(args, "offline").cache)))
+            collect = resume_command(everything_args(args), PR_STATES)
+            cache = open_context(args, "offline").cache
+            print("\n".join(render_stats(cache, collect)))
             print()
             quiet = False
         else:
@@ -4442,6 +4719,8 @@ def build_parser(
             "   # scan all repositories for open pull requests",
             "-s all -r '^api'   # open, closed and merged PRs of matching repositories",
             "-N   # only repositories not scanned yet (resumes an interrupted sync)",
+            "-s all -N -w 4   # collect everything once, gently",
+            "--incremental   # afterwards: only what changed since the last time",
         ),
     )
     add_scope_arguments(sync)
@@ -4454,6 +4733,23 @@ def build_parser(
         help=(
             "Scan only repositories not yet scanned for these states (also resumes an "
             "interrupted sync)"
+        ),
+    )
+    sync.add_argument(
+        "--incremental",
+        action="store_true",
+        help=(
+            "Collect only what changed since the last such update, for everyone and "
+            "in all states; everything must have been collected once (-s all -N)"
+        ),
+    )
+    sync.add_argument(
+        "--since",
+        default=None,
+        metavar="WHEN",
+        help=(
+            "Incremental update from this moment instead: a date (2026-11-28, "
+            "2026.11.28, 11/28/2026) or a period (1d, 2w, 3mo, 1y)"
         ),
     )
 
