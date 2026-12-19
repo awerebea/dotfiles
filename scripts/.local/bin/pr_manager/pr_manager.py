@@ -43,8 +43,8 @@ import threading
 import time
 import tty
 import webbrowser
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -146,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.5.2"
+__version__ = "2.6.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -173,6 +173,16 @@ HTTP_TOO_MANY_REQUESTS = 429
 # Seconds to wait before each retry of a transient API failure
 RETRY_DELAYS = (5, 10, 20)
 REQUEST_TIMEOUT = 30
+# GitHub's secondary rate limit (too much at once): every request pauses for the
+# time GitHub asks for, or else LIMIT_PAUSE seconds doubling each time, then they
+# start LIMIT_SPACING seconds apart (doubling too). More than LIMIT_PAUSES pauses,
+# or one longer than LIMIT_PAUSE_MAX, give up
+LIMIT_PAUSE = 60
+LIMIT_PAUSE_MAX = 300
+LIMIT_PAUSES = 3
+LIMIT_SPACING = 0.5
+LIMIT_BODY_MAX = 4096  # a refusal is a short answer; larger ones are data
+RESUME_WORKERS = 4  # concurrency suggested for continuing a throttled scan
 # The cache is saved after this many scanned repositories (and at the end)
 SAVE_EVERY = 25
 CACHE_SCHEMA = 1
@@ -240,6 +250,11 @@ class AppError(Exception):
     def __init__(self, message: str, code: int = 1) -> None:
         super().__init__(message)
         self.code = code
+
+
+class RateLimitError(AppError):
+    """GitHub refuses requests for now (the quota is used up, or too many came
+    at once), so the requests still to come would fail too."""
 
 
 class MissingTokenError(AppError):
@@ -848,14 +863,110 @@ STATE_QUALIFIERS = {
 }
 
 
+def rate_limit(response: requests.Response) -> tuple[str, str]:
+    """
+    Whether a response is a rate limit refusal: "primary" (the quota is used
+    up), "secondary" (too many requests at once) or "" (neither), and what
+    GitHub says about it. GraphQL may refuse with status 200 too.
+    """
+    status = response.status_code
+    refused = status in (HTTP_FORBIDDEN, HTTP_TOO_MANY_REQUESTS)
+    if not refused and (
+        status >= HTTP_BAD_REQUEST or len(response.content) > LIMIT_BODY_MAX
+    ):
+        return "", ""
+    body: Any = None
+    with contextlib.suppress(ValueError):
+        body = response.json()
+    body = body if isinstance(body, dict) else {}
+    errors = [e for e in body.get("errors") or [] if isinstance(e, dict)]
+    texts = [body.get("message"), *(e.get("message") for e in errors)]
+    message = "; ".join(str(text) for text in texts if text)
+    if (refused or not body.get("data")) and "secondary rate limit" in message.lower():
+        return "secondary", message
+    if any(e.get("type") == "RATE_LIMITED" for e in errors):
+        return "primary", message
+    if refused and response.headers.get("X-RateLimit-Remaining") == "0":
+        return "primary", message
+    if status == HTTP_TOO_MANY_REQUESTS or (
+        refused and response.headers.get("Retry-After")
+    ):
+        return "secondary", message
+    return "", message
+
+
 class Client:
     """A small GitHub API client: REST and GraphQL with retries for transient
-    failures. One requests session per thread, so it can be shared by workers."""
+    failures. One requests session per thread, so it can be shared by workers;
+    a rate limit met by one of them holds back all of them."""
 
     def __init__(self, token: str) -> None:
         self.token = token
         self.local = threading.local()
         self._login: str | None = None
+        self.max_pauses = LIMIT_PAUSES
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.reason = ""  # why it was stopped
+        self.pauses = 0
+        self.resume_at = 0.0  # no request starts before this monotonic time
+        self.next_start = 0.0
+        self.spacing = 0.0  # seconds between request starts, once throttled
+
+    def stop(self, reason: str) -> None:
+        """Make the requests that wait or are still to come fail at once."""
+        with self.lock:
+            self.reason = self.reason or reason
+        self.stopped.set()
+
+    def wait_turn(self) -> float:
+        """
+        Wait for the pause and the spacing of a throttled client to pass.
+
+        Returns:
+            The monotonic time the request starts at
+
+        Raises:
+            RateLimitError: If the client was stopped
+        """
+        with self.lock:
+            turn = max(time.monotonic(), self.resume_at, self.next_start)
+            self.next_start = turn + self.spacing if self.spacing else 0.0
+        while not self.stopped.is_set():
+            now = time.monotonic()
+            # another pause may have begun while waiting
+            wake = max(turn, self.resume_at)
+            if now >= wake:
+                return now
+            self.stopped.wait(wake - now)
+        raise RateLimitError(self.reason)
+
+    def throttled(self, message: str, retry_after: str, started: float) -> None:
+        """
+        Begin a pause after the secondary rate limit refused a request that
+        started at `started`, or stop the client when there were too many.
+        Refusals of requests sent before the pause belong to the same one.
+        """
+        said = message or "too many requests at once"
+        with self.lock:
+            if self.stopped.is_set() or started < self.resume_at:
+                return
+            pause = LIMIT_PAUSE * 2**self.pauses
+            if retry_after.isdigit():
+                pause = max(int(retry_after), 1)
+            self.pauses += 1
+            give_up = self.pauses > self.max_pauses or pause > LIMIT_PAUSE_MAX
+            if not give_up:
+                self.resume_at = self.next_start = time.monotonic() + pause
+                self.spacing = self.spacing * 2 or LIMIT_SPACING
+        if give_up:
+            self.stop(f"GitHub is still limiting requests: {said}")
+            return
+        end_progress()
+        warn(
+            f"GitHub is limiting requests: {said} Waiting {pause}s, then going on "
+            f"more slowly (pause {self.pauses} of {self.max_pauses})"
+        )
 
     def session(self) -> requests.Session:
         """The session of the calling thread."""
@@ -875,15 +986,19 @@ class Client:
     def request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         """
         Send a request, retrying server errors and connection failures with
-        the RETRY_DELAYS backoff.
+        the RETRY_DELAYS backoff, and refusals by the secondary rate limit
+        after a pause shared by all threads.
 
         Raises:
-            AppError: On a failure that retrying cannot fix (bad token, rate
-                limit) or when the retries run out
+            RateLimitError: If the quota is used up, or the pauses did not help
+            AppError: On another failure that retrying cannot fix (bad token)
+                or when the retries run out
         """
         url = path if path.startswith("http") else f"{GITHUB_API}/{path.lstrip('/')}"
         last = "no response"
-        for attempt in range(len(RETRY_DELAYS) + 1):
+        attempt = 0
+        while attempt <= len(RETRY_DELAYS):
+            started = self.wait_turn()
             try:
                 response = self.session().request(
                     method, url, timeout=REQUEST_TIMEOUT, **kwargs
@@ -895,18 +1010,20 @@ class Client:
                 logging.debug("%s %s -> %s", method, url, response.status_code)
                 if response.status_code == HTTP_UNAUTHORIZED:
                     raise AppError("GitHub rejected the token (401 Unauthorized)")
-                limited = response.status_code == HTTP_TOO_MANY_REQUESTS or (
-                    response.status_code == HTTP_FORBIDDEN
-                    and response.headers.get("X-RateLimit-Remaining") == "0"
-                )
-                if limited:
+                limit, message = rate_limit(response)
+                if limit == "secondary":
+                    retry_after = response.headers.get("Retry-After", "")
+                    self.throttled(message, retry_after, started)
+                    continue
+                if limit:
                     reset = response.headers.get("X-RateLimit-Reset", "")
                     when = ""
                     if reset.isdigit():
                         when = (
                             f"; resets at {datetime.fromtimestamp(int(reset)):%H:%M:%S}"
                         )
-                    raise AppError(f"GitHub rate limit exceeded{when}")
+                    self.stop(f"GitHub rate limit exceeded{when}")
+                    raise RateLimitError(self.reason)
                 if response.status_code < HTTP_SERVER_ERROR:
                     return response
                 last = f"HTTP {response.status_code}"
@@ -921,6 +1038,7 @@ class Client:
                     len(RETRY_DELAYS) + 1,
                 )
                 time.sleep(RETRY_DELAYS[attempt])
+            attempt += 1
         raise AppError(
             f"GitHub request failed after {len(RETRY_DELAYS) + 1} attempts: {method} "
             f"{path} ({last})"
@@ -954,7 +1072,10 @@ class Client:
             raise AppError(f"GitHub GraphQL error: {messages}")
         data = body.get("data")
         if not isinstance(data, dict):
-            raise AppError(f"GitHub GraphQL returned no data ({response.status_code})")
+            said = f": {body['message']}" if body.get("message") else ""
+            raise AppError(
+                f"GitHub GraphQL returned no data ({response.status_code}){said}"
+            )
         return data
 
     def login(self) -> str:
@@ -1233,6 +1354,7 @@ def empty_cache(org: str) -> dict[str, Any]:
         "updated_at": "",
         "login": "",
         "coverage": {},
+        "active": [],
         "repos": {},
     }
 
@@ -1263,6 +1385,7 @@ def load_cache(path: Path, org: str) -> dict[str, Any]:
         )
     cache.setdefault("login", "")
     cache.setdefault("coverage", {})
+    cache.setdefault("active", [])  # added later; filled by the next sync
     return cache
 
 
@@ -1312,6 +1435,26 @@ def has_coverage(
     if all(any(s in covered.get(o, {}) for o in owners) for s in states):
         return True
     return any(set(states) <= set(e["states"]) for e in cache["repos"].values())
+
+
+def unscanned_repositories(
+    cache: dict[str, Any], author: str | None, states: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """
+    Where the cache may lack pull requests of the author (of everyone when
+    None): the states not collected for all repositories, and the known
+    repositories not scanned for them. Both are empty when nothing lacks.
+    """
+    covered = cache["coverage"]
+    owners = ["*"] + ([author.lower()] if author else [])
+    lacking = [s for s in states if not any(s in covered.get(o, {}) for o in owners)]
+    repos = cache["repos"]
+    names = [
+        name
+        for name in sorted({*cache["active"], *repos})
+        if not set(lacking) <= set(repos.get(name, {}).get("states", []))
+    ]
+    return (lacking, names) if names else ([], [])
 
 
 def apply_search(
@@ -1657,6 +1800,70 @@ def terminal_progress(done: int, total: int, label: str) -> None:
     terminal_status(f"{bar} {int(share * 100):3d}% {done}/{total} {label}")
 
 
+def cancel_all(futures: Iterable[Future[Any]]) -> None:
+    """Drop the work that has not started yet."""
+    for future in futures:
+        future.cancel()
+
+
+@contextlib.contextmanager
+def stop_on_interrupt(client: Client, futures: Iterable[Future[Any]]) -> Iterator[None]:
+    """On Ctrl-C, do not start or wait for the rest of the work."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        cancel_all(futures)
+        client.stop("Interrupted")
+        raise
+
+
+def resume_command(args: argparse.Namespace, states: Sequence[str]) -> str:
+    """The sync command that scans only what was not scanned yet for the
+    states, with the same repositories, organization and files."""
+    every = len(states) == len(PR_STATES)
+    command = [PROG_NAME, "sync", "-s", "all" if every else ",".join(states), "-N"]
+    workers = min(args.workers, RESUME_WORKERS)
+    command += ["-w", str(workers)]
+    if args.org != DEFAULT_ORGANIZATION:
+        command += ["-O", args.org]
+    for flag, value in (
+        ("-r", args.repo),
+        ("-e", args.exclude_repo),
+        ("-l", args.limit),
+        ("-c", args.config),
+        ("-D", args.cache_file),
+        ("-K", args.token_file),
+    ):
+        if value:
+            command += [flag, str(value)]
+    if args.ignore_case:
+        command.append("-i")
+    return shlex.join(command)
+
+
+def coverage_gap(
+    args: argparse.Namespace,
+    cache: dict[str, Any],
+    author: str | None,
+    states: Sequence[str],
+) -> tuple[str, str]:
+    """
+    Whether the selected repositories were only partly scanned for the
+    states, so that the list misses pull requests: a text saying so and the
+    command that scans the rest ('' and '' when nothing is missing).
+    """
+    lacking, names = unscanned_repositories(cache, author, states)
+    scope = select_repositories(sorted({*cache["active"], *cache["repos"]}), args)
+    missing = set(names) & set(scope)
+    if not missing:
+        return "", ""
+    text = (
+        f"{', '.join(lacking)} pull requests are incomplete: "
+        f"{len(scope) - len(missing)} of {len(scope)} repositories were scanned"
+    )
+    return text, resume_command(args, lacking)
+
+
 def scan_repositories(
     client: Client,
     cache: dict[str, Any],
@@ -1671,32 +1878,49 @@ def scan_repositories(
 
     Returns:
         The failures, one text per repository that could not be scanned
+
+    Raises:
+        RateLimitError: If GitHub stopped the scan; what was scanned is saved
     """
     failures: list[str] = []
-    done = 0
+    done = scanned = 0
+    limit: RateLimitError | None = None
     try:
         with ThreadPoolExecutor(max_workers=max(args.workers, 1)) as pool:
             futures = {
                 pool.submit(fetch_repository_prs, client, args.org, n, states): n
                 for n in scope
             }
-            for future in as_completed(futures):
-                name = futures[future]
-                done += 1
-                try:
-                    found = future.result()
-                    logging.debug("%s: %s pull requests", name, len(found))
-                    apply_scan(cache, name, found, states)
-                except AppError as exc:
-                    failures.append(f"{name}: {exc}")
-                terminal_progress(done, len(scope), "repositories scanned")
-                if done % SAVE_EVERY == 0:
-                    save_cache(cache_file, cache)
+            with stop_on_interrupt(client, futures):
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
+                    name = futures[future]
+                    done += 1
+                    try:
+                        found = future.result()
+                        logging.debug("%s: %s pull requests", name, len(found))
+                        apply_scan(cache, name, found, states)
+                        scanned += 1
+                    except RateLimitError as exc:
+                        limit = limit or exc
+                        cancel_all(futures)
+                        continue
+                    except AppError as exc:
+                        failures.append(f"{name}: {exc}")
+                    terminal_progress(done, len(scope), "repositories scanned")
+                    if done % SAVE_EVERY == 0:
+                        save_cache(cache_file, cache)
     finally:
         end_progress()
         save_cache(cache_file, cache)
     for failure in failures:
         print(f"{paint('Failed', COLOR_RED_BOLD)} {failure}", file=sys.stderr)
+    if limit:
+        raise RateLimitError(
+            f"{str(limit).rstrip('.')}. Stopped after {scanned} of {len(scope)} "
+            "repositories, which are saved"
+        )
     return failures
 
 
@@ -1738,6 +1962,7 @@ def sync_cache(
     finally:
         end_progress()
     active = [r["name"] for r in repos if not r["archived"]]
+    cache["active"] = sorted(active)
     known = set(cache["repos"])
     new = [name for name in active if name not in known] if known else []
     summary = (
@@ -1785,6 +2010,12 @@ def sync_cache(
                         terminal_progress(done, total, search_label(state, repos))
 
                     found.extend(search_all(client, args.org, None, state, progress))
+        except RateLimitError as exc:
+            # Scanning would be refused too
+            raise RateLimitError(
+                f"{str(exc).rstrip('.')}. Nothing was changed in the cache; run it "
+                "again in a few minutes"
+            ) from exc
         except AppError as exc:
             end_progress()
             warn(f"The search failed ({exc}); scanning the repositories instead")
@@ -1799,7 +2030,16 @@ def sync_cache(
             f"{stamp()} Scanning {len(scope)} of {len(active)} repositories "
             f"({', '.join(states)})"
         )
-        failures = scan_repositories(client, cache, cache_file, args, scope, states)
+        try:
+            failures = scan_repositories(client, cache, cache_file, args, scope, states)
+        except RateLimitError as exc:
+            # -N goes on only where something was never scanned for the states
+            left = any(
+                not set(states) <= set(cache["repos"].get(n, {}).get("states", []))
+                for n in scope
+            )
+            how = f" with: {resume_command(args, states)}" if left else " by rerunning"
+            raise RateLimitError(f"{exc}. Continue in a few minutes{how}") from exc
     total_prs = sum(len(e["prs"]) for e in cache["repos"].values())
     print(
         f"{stamp()} Collected {len(scope) - len(failures)} of {len(active)} active "
@@ -1964,6 +2204,7 @@ def refresh_pull_requests(
     if not by_repo:
         return
     failures: list[str] = []
+    limit: RateLimitError | None = None
     total = len(rows)
     refreshed = 0
     with ThreadPoolExecutor(max_workers=max(args.workers, 1)) as pool:
@@ -1971,14 +2212,21 @@ def refresh_pull_requests(
             pool.submit(fetch_prs_by_numbers, client, args.org, repo, numbers): repo
             for repo, numbers in by_repo.items()
         }
-        for future in as_completed(futures):
-            repo = futures[future]
-            try:
-                apply_refresh(ctx.cache, repo, future.result(), states)
-            except AppError as exc:
-                failures.append(f"{repo}: {exc}")
-            refreshed += len(by_repo[repo])
-            terminal_progress(refreshed, total, "pull requests refreshed")
+        with stop_on_interrupt(client, futures):
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+                repo = futures[future]
+                try:
+                    apply_refresh(ctx.cache, repo, future.result(), states)
+                except RateLimitError as exc:
+                    limit = limit or exc
+                    cancel_all(futures)
+                    continue
+                except AppError as exc:
+                    failures.append(f"{repo}: {exc}")
+                refreshed += len(by_repo[repo])
+                terminal_progress(refreshed, total, "pull requests refreshed")
     end_progress()
     save_cache(ctx.cache_file, ctx.cache)
     if failures:
@@ -1987,6 +2235,8 @@ def refresh_pull_requests(
         ctx.problem = (
             f"{len(failures)} of {len(by_repo)} repositories could not be refreshed"
         )
+    if limit:
+        ctx.problem = str(limit)
 
 
 def prepare_rows(
@@ -2054,6 +2304,10 @@ def cmd_list(args: argparse.Namespace) -> int:
     ctx = open_context(args, args.update)
     rows, author = prepare_rows(args, ctx, states, args.update)
     report_problem(ctx)
+    gap, command = coverage_gap(args, ctx.cache, author, states)
+    if gap and has_coverage(ctx.cache, author, states):
+        how = f"Scan the rest with: {command}" if author is None else "Use -U"
+        warn(f"{gap}. {how}")
     failed = int(bool(ctx.problem) and args.update in ("quick", "full"))
     rows = sort_rows(rows, args.sort, args.reverse)
 
@@ -2729,6 +2983,16 @@ def write_picker(
         rows, message = [], paint(f"Error: {exc}", COLOR_RED_BOLD)
     if message and not message.startswith("\033"):
         message = paint(message, COLOR_BLUE)
+    with contextlib.suppress(AppError):  # an unknown author is reported above
+        author = view_author(session.view, ctx)
+        ns, states = view_args(args, session.view), session.view.states()
+        gap, command = coverage_gap(ns, ctx.cache, author, states)
+        if gap:
+            how = f"Scan the rest with: {command}"
+            if author is not None:
+                how = f"Find them all with {keys.get('full', 'list -U')} (full update)"
+            gap = paint(f"{gap}. {how}", COLOR_YELLOW)
+            message = f"{message}\n{gap}" if message else gap
     lines, header = render_picker(
         rows, session.view, ctx, keys, picker_width(), session.unicode, message
     )
@@ -3383,7 +3647,9 @@ def act_preview(session: Session, args: argparse.Namespace, key: str) -> None:
     repo, _, number = key.rpartition("#")
     try:
         token = get_github_token(args.token, args.token_file, args.config_values)
-        data = make_client(token).graphql(
+        client = make_client(token)
+        client.max_pauses = 0  # say it at once instead of a silent pause
+        data = client.graphql(
             PREVIEW_QUERY, {"owner": args.org, "name": repo, "number": int(number)}
         )
         node = (data.get("repository") or {}).get("pullRequest")

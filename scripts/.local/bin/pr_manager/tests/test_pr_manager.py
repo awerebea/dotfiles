@@ -73,6 +73,11 @@ class FakeClient:
         self.down = ""
         self.search_error = ""
         self.bots = {"dependabot"}
+        self.limit_after: int | None = None  # repositories served before a limit
+        self.stopped = ""
+
+    def stop(self, reason: str) -> None:
+        self.stopped = reason
 
     def login(self) -> str:
         self.check_up()
@@ -106,6 +111,10 @@ class FakeClient:
         name = variables["name"]
         if name in self.fail:
             raise pm.AppError(f"boom {name}")
+        if self.limit_after is not None:
+            if self.limit_after <= 0:
+                raise pm.RateLimitError("Slow down.")
+            self.limit_after -= 1
         nodes = self.repos[name]
         if "pullRequest(number" in query and "$number" in query:
             self.calls.append(("GRAPHQL", name))
@@ -1354,6 +1363,167 @@ class ClientTests(IsolatedTestCase):
             client.graphql("query", {})
         self.assertIn("nope", str(ctx.exception))
 
+    SECONDARY = "You have exceeded a secondary rate limit."
+
+    def throttled(self, status: int = 403, **headers: str) -> Any:
+        names = {k.replace("_", "-"): v for k, v in headers.items()}
+        return self.response(
+            status,
+            {"message": self.SECONDARY},
+            {"X-RateLimit-Remaining": "4900", **names},
+        )
+
+    def run_clock(self, client: Any) -> list[float]:
+        """Let waiting move a fake clock; returns the waits as they happen."""
+        waits: list[float] = []
+        clock = [1000.0]
+
+        def wait(seconds: float) -> bool:
+            waits.append(seconds)
+            clock[0] += seconds
+            return client.stopped.is_set()
+
+        for patcher in (
+            mock.patch.object(pm.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(client.stopped, "wait", side_effect=wait),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return waits
+
+    def test_secondary_limit_pauses_and_retries(self) -> None:
+        ok = self.response(200, {"data": {"a": 1}})
+        for status in (403, 429, 200):
+            client = self.build_client(self.throttled(status, Retry_After="7"), ok)
+            waits = self.run_clock(client)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(client.graphql("query", {}), {"a": 1})
+            self.assertEqual(waits, [7], status)
+            self.assertIn(self.SECONDARY, err.getvalue())
+
+    def test_secondary_limit_gives_up_and_stops_everyone(self) -> None:
+        client = self.build_client(*[self.throttled()] * 9)
+        waits = self.run_clock(client)
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(pm.RateLimitError, self.SECONDARY),
+        ):
+            client.graphql("query", {})
+        self.assertEqual(waits, [60, 120, 240])
+        sent = client.local.session.request.call_count
+        with self.assertRaises(pm.RateLimitError):
+            client.rest("GET", "user")
+        self.assertEqual(client.local.session.request.call_count, sent)
+
+    def test_refusals_of_one_burst_are_one_pause(self) -> None:
+        client = self.build_client()
+        self.run_clock(client)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(20):
+                client.throttled(self.SECONDARY, "", 1000.0)
+        self.assertEqual(client.pauses, 1)
+        self.assertEqual(err.getvalue().count("Waiting 60s"), 1)
+        # then the requests start apart from each other
+        starts = [client.wait_turn() for _ in range(3)]
+        self.assertEqual(starts, [1060.0, 1060.5, 1061.0])
+
+    def test_a_long_retry_after_is_not_waited_for(self) -> None:
+        client = self.build_client(self.throttled(Retry_After="3600"))
+        waits = self.run_clock(client)
+        with self.assertRaises(pm.RateLimitError):
+            client.rest("GET", "user")
+        self.assertEqual(waits, [])
+
+    def test_graphql_quota_error_is_a_rate_limit(self) -> None:
+        body = {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit"}]}
+        with self.assertRaises(pm.RateLimitError):
+            self.build_client(self.response(200, body)).graphql("query", {})
+
+    def test_other_refusals_are_not_rate_limits(self) -> None:
+        client = self.build_client(self.response(403, {"message": "SAML needed"}))
+        with self.assertRaisesRegex(pm.AppError, "403.*SAML needed") as ctx:
+            client.graphql("query", {})
+        self.assertNotIsInstance(ctx.exception, pm.RateLimitError)
+
+
+class RateLimitedScanTests(IsolatedTestCase):
+    """What the commands do when GitHub stops a scan."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {f"r{n}": [node(n)] for n in range(8)}
+        for n in range(4):
+            self.client.repos[f"r{n}"].append(node(50 + n, state="MERGED"))
+        run_main("sync")
+
+    def limited_sync(self) -> tuple[int, str, str]:
+        self.client.limit_after = 3
+        result = run_main("sync", "-s", "all", "-r", "^r", "-w", "1")
+        self.client.limit_after = None
+        return result
+
+    def test_scan_stops_with_one_message_and_the_resume_command(self) -> None:
+        code, _, err = self.limited_sync()
+        self.assertEqual(code, 1)
+        self.assertNotIn("Failed", err)
+        self.assertEqual(err.count("Slow down"), 1)
+        self.assertIn("Stopped after 3 of 8 repositories", err)
+        command = "pr-manager sync -s all -N -w 1 -r '^r'"
+        self.assertIn(command, err)
+        self.client.calls.clear()
+        code, _, err = run_main(*shlex.split(command)[1:])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([c for c in self.client.calls if c[0] == "GRAPHQL"]), 5)
+
+    def test_a_rescan_is_not_resumed_with_new_only(self) -> None:
+        self.client.limit_after = 3
+        _, _, err = run_main("sync", "-r", "^r", "-w", "1")
+        self.assertIn("by rerunning", err)
+        self.assertNotIn("-N", err)
+
+    def test_a_limited_search_does_not_scan(self) -> None:
+        self.client.calls.clear()
+        with mock.patch.object(
+            pm, "search_is_cheaper", side_effect=pm.RateLimitError("Slow down.")
+        ):
+            code, _, err = run_main("sync", "-s", "all")
+        self.assertEqual(code, 1)
+        self.assertIn("Slow down", err)
+        self.assertNotIn(("GRAPHQL", "r0"), self.client.calls)
+
+    def test_limited_refresh_is_reported_once(self) -> None:
+        self.client.limit_after = 0
+        code, out, err = run_main("list")
+        self.assertEqual(code, 0)
+        self.assertIn("r0", out)
+        self.assertEqual(err.count("Slow down"), 1)
+        self.assertNotIn("Failed", err)
+
+    def test_list_warns_about_an_incomplete_scan(self) -> None:
+        self.limited_sync()
+        _, _, err = run_main("list", "-A", "-s", "all", "-x")
+        self.assertIn("3 of 8 repositories were scanned", err)
+        self.assertIn("pr-manager sync -s closed,merged -N", err)
+        # open pull requests were all collected
+        _, _, err = run_main("list", "-A", "-x")
+        self.assertEqual(err, "")
+        run_main("sync", "-s", "all", "-N")
+        _, _, err = run_main("list", "-A", "-s", "all", "-x")
+        self.assertEqual(err, "")
+
+    def test_repositories_never_scanned_count_as_missing(self) -> None:
+        self.cache_file.unlink()
+        self.limited_sync()
+        _, _, err = run_main("list", "-A", "-x")
+        self.assertIn("3 of 8 repositories were scanned", err)
+
+    def test_interrupt_stops_the_workers(self) -> None:
+        with mock.patch.object(pm, "apply_scan", side_effect=KeyboardInterrupt):
+            code, _, _ = run_main("sync", "-r", "^r", "-w", "1")
+        self.assertEqual(code, 130)
+        self.assertEqual(self.client.stopped, "Interrupted")
+
 
 @dataclasses.dataclass
 class Picker:
@@ -1652,6 +1822,18 @@ class ManageTests(IsolatedTestCase):
         del os.environ["GITHUB_PAT"]
         _, _, _, picker = self.manage("-x", actions=(("approve", "api#1"),))
         self.assertIn("Error: GitHub token not found", picker.headers[0])
+
+    def test_header_warns_about_an_incomplete_scan(self) -> None:
+        self.client.limit_after = 1
+        run_main("sync", "-s", "all", "-r", ".", "-w", "1")
+        self.client.limit_after = None
+        _, _, _, picker = self.manage(
+            "-x", "-A", "-s", "all", actions=(("view", "state"), ("show",))
+        )
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("1 of 2 repositories were scanned", header)
+        self.assertIn("pr-manager sync -s closed,merged -N", header)
+        self.assertNotIn("incomplete", picker.headers[0])  # state=open
 
     def test_preview_is_read_once(self) -> None:
         _, _, _, picker = self.manage(
