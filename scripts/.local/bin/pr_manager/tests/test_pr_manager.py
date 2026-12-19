@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -92,6 +95,10 @@ class FakeClient:
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         self.check_up()
+        if query.startswith("mutation"):
+            name = re.search(r"\{ (\w+)\(", query)
+            self.calls.append(("MUTATION", name[1] if name else query))
+            return {}
         if "search(" in query:
             if self.search_error:
                 raise pm.AppError(self.search_error)
@@ -1346,6 +1353,406 @@ class ClientTests(IsolatedTestCase):
         with self.assertRaises(pm.AppError) as ctx:
             client.graphql("query", {})
         self.assertIn("nope", str(ctx.exception))
+
+
+@dataclasses.dataclass
+class Picker:
+    """What a fake fzf session of manage saw: its command line and input,
+    and for each action run in it the output and the shown header and rows."""
+
+    command: list[str] = dataclasses.field(default_factory=list)
+    input: str = ""
+    results: list[tuple[int, str, str]] = dataclasses.field(default_factory=list)
+    headers: list[str] = dataclasses.field(default_factory=list)
+    rows: list[list[str]] = dataclasses.field(default_factory=list)
+
+    def bind(self, key: str) -> str:
+        """The action bound to a key ('' when unbound)."""
+        prefix = f"--bind={key}:"
+        return next(
+            (a[len(prefix) :] for a in self.command if a.startswith(prefix)), ""
+        )
+
+    def keys(self, rows: list[str]) -> list[str]:
+        return [row.split("\t", 1)[0] for row in rows]
+
+
+class ManageTests(IsolatedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client.repos = {
+            "api": [
+                node(1, "Mine ready"),
+                node(2, "Mine draft", isDraft=True),
+                node(5, "Mine pending", reviewDecision="REVIEW_REQUIRED"),
+            ],
+            "web": [node(3, "Bob ready", author={"login": "bob"})],
+        }
+        run_main("sync")
+        self.client.calls.clear()
+        self.waits = 0
+
+    def manage(
+        self, *argv: str, actions: tuple[tuple[str, ...], ...] = (), keys: str = ""
+    ) -> tuple[int, str, str, Picker]:
+        """Run manage with a fake fzf that runs the actions (as its key
+        bindings would) and answers the questions with the keys."""
+        picker = Picker()
+
+        def fake_fzf(command: list[str], **kwargs: Any) -> Any:
+            picker.command, picker.input = command, kwargs.get("input") or ""
+            preview = next(a for a in command if a.startswith("--preview="))
+            session = shlex.split(preview.removeprefix("--preview="))[3]
+            for action in actions:
+                picker.results.append(run_main("_manage", session, *action))
+                if action[0] not in ("view", "show"):
+                    run_main("_manage", session, "show")
+                picker.headers.append(
+                    (Path(session) / "header.txt").read_text(encoding="utf-8")
+                )
+                rows = (Path(session) / "rows.txt").read_text(encoding="utf-8")
+                picker.rows.append(rows.splitlines())
+            return subprocess.CompletedProcess(command, 130)
+
+        def wait() -> None:
+            self.waits += 1
+
+        with (
+            mock.patch.object(pm, "find_fzf", return_value="fzf"),
+            mock.patch.object(pm.subprocess, "run", side_effect=fake_fzf),
+            mock.patch.object(pm, "read_key", side_effect=list(keys)),
+            mock.patch.object(pm, "wait_for_key", side_effect=wait),
+        ):
+            code, out, err = run_main("manage", *argv)
+        return code, out, err, picker
+
+    def actions(self) -> list[tuple[str, str]]:
+        return [
+            c
+            for c in self.client.calls
+            if c[0] in ("PUT", "POST", "PATCH", "DELETE", "MUTATION")
+        ]
+
+    def test_starts_fzf_with_the_rows_of_the_view(self) -> None:
+        code, _, err, picker = self.manage()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            picker.keys(picker.input.splitlines()), ["api#1", "api#2", "api#5"]
+        )
+        self.assertIn("api#1\thttps://github.com/org/r/pull/1\t", picker.input)
+        self.assertIn("--id-nth=1", picker.command)
+        self.assertIn("--with-nth=3..", picker.command)
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("author=me (me)", header)
+        self.assertIn("sort=repo ▲", header)
+        self.assertIn("alt-m merge", header)
+        self.assertIn("execute(", picker.bind("alt-m"))
+        self.assertIn("toggle-preview", picker.bind("ctrl-o"))
+        # merging everything shown is off unless asked for
+        self.assertEqual(picker.bind("alt-M"), "")
+        self.assertNotIn("merge ready shown", header)
+        _, _, _, picker = self.manage("--allow-merge-ready")
+        self.assertIn("select-all+execute(", picker.bind("alt-M"))
+
+    def test_the_session_directory_is_removed(self) -> None:
+        _, _, _, picker = self.manage()
+        preview = next(a for a in picker.command if a.startswith("--preview="))
+        self.assertFalse(Path(shlex.split(preview[10:])[3]).exists())
+
+    def test_view_keys_change_the_rows_and_the_header(self) -> None:
+        _, _, _, picker = self.manage(
+            actions=(("view", "sort"), ("view", "reverse"), ("view", "ready"))
+        )
+        self.assertIn("reload(cat ", picker.results[0][1])
+        self.assertIn("transform-header(cat ", picker.results[0][1])
+        self.assertIn("sort=author ▲", picker.headers[0])
+        self.assertIn("sort=author ▼", picker.headers[1])
+        self.assertIn("ready (open, approved, mergeable, not draft)", picker.headers[2])
+        self.assertEqual(picker.keys(picker.rows[2]), ["api#1"])
+
+    def test_ascii_sort_marks_where_unicode_cannot_be_shown(self) -> None:
+        with mock.patch.object(pm, "unicode_ok", return_value=False):
+            _, _, _, picker = self.manage(actions=(("view", "reverse"),))
+        self.assertIn("sort=repo v", picker.headers[0])
+        self.assertNotIn("▼", picker.headers[0])
+
+    def test_state_status_and_mergeable_cycle(self) -> None:
+        view = pm.View()
+        self.assertEqual(pm.change_view(view, "state").state, "merged")
+        self.assertEqual(pm.change_view(pm.View(state="all"), "state").state, "open")
+        self.assertEqual(
+            pm.change_view(pm.View(state="open,merged"), "state").state, "open"
+        )
+        self.assertEqual(pm.change_view(view, "status").status, "approved")
+        self.assertEqual(pm.change_view(view, "mergeable").mergeable, "mergeable")
+        ready = pm.View(ready=True)
+        self.assertFalse(pm.change_view(ready, "status").ready)
+        self.assertTrue(pm.change_view(ready, "sort").ready)
+
+    def test_author_key_cycles_me_all_and_the_last_login(self) -> None:
+        _, _, _, picker = self.manage(actions=(("view", "author"), ("view", "author")))
+        self.assertIn("author=all", picker.headers[0])
+        self.assertIn("web#3", picker.keys(picker.rows[0]))
+        self.assertIn("author=me", picker.headers[1])
+        _, _, _, picker = self.manage("-a", "bob", actions=(("view", "author"),) * 3)
+        self.assertEqual(picker.keys(picker.input.splitlines()), ["web#3"])
+        self.assertIn("author=me", picker.headers[0])
+        self.assertIn("author=all", picker.headers[1])
+        self.assertIn("author=bob", picker.headers[2])
+
+    def test_pick_author(self) -> None:
+        with mock.patch.object(
+            pm,
+            "run_fzf_prompt",
+            return_value=(0, ["", "bob\t1 cached pull request(s)"]),
+        ):
+            _, _, _, picker = self.manage(actions=(("pick-author",),))
+        self.assertIn("author=bob", picker.headers[0])
+        self.assertEqual(picker.keys(picker.rows[0]), ["web#3"])
+        # a login typed that is not listed
+        with mock.patch.object(pm, "run_fzf_prompt", return_value=(1, ["carol"])):
+            _, _, _, picker = self.manage(actions=(("pick-author",),))
+        self.assertIn("author=carol", picker.headers[0])
+
+    def test_filters(self) -> None:
+        answers = [
+            (0, ["title\ttitle  (none)"]),
+            (1, ["draft$"]),
+            (0, ["repo\trepo  (none)"]),
+            (1, ["(unclosed"]),
+            (130, [""]),
+        ]
+        with mock.patch.object(pm, "run_fzf_prompt", side_effect=answers):
+            _, _, _, picker = self.manage(actions=(("filters",),))
+        self.assertIn("title=/draft$/", picker.headers[0])
+        self.assertEqual(picker.keys(picker.rows[0]), ["api#2"])
+        self.assertEqual(self.waits, 1)  # the invalid pattern was shown
+
+    def test_merge_skips_what_is_not_ready_and_asks(self) -> None:
+        _, _, _, picker = self.manage(
+            "-d", "0", actions=(("merge", "api#1", "api#5"),), keys="y"
+        )
+        code, out, _ = picker.results[0]
+        self.assertEqual(code, 0)
+        self.assertIn("api#5: it is not approved", out)
+        self.assertIn("Merge this pull request?", out)
+        self.assertIn(("PUT", "repos/example-org/api/pulls/1/merge"), self.actions())
+        self.assertIn("Merged 1 of 1", picker.headers[0])
+        self.assertNotIn("api#1", picker.keys(picker.rows[0]))
+        self.assertEqual(self.waits, 1)
+
+    def test_merge_with_no_input_does_not_ask_and_keeps_the_delay(self) -> None:
+        with mock.patch.object(pm.time, "sleep") as sleep:
+            _, _, _, picker = self.manage(
+                "-A", "-I", "-d", "9", actions=(("merge", "api#1", "web#3"),)
+            )
+        self.assertIn("Merged 2 of 2", picker.headers[0])
+        sleep.assert_called_once_with(9)
+
+    def test_merge_ready_shown_counts_what_is_not_ready(self) -> None:
+        _, _, _, picker = self.manage(
+            "-I",
+            "-d",
+            "0",
+            "--allow-merge-ready",
+            actions=(("merge-ready", "api#1", "api#2", "api#5"),),
+        )
+        self.assertIn("2 shown pull request(s) are not ready", picker.results[0][1])
+        self.assertNotIn("Skipped api#2", picker.results[0][1])
+        self.assertIn("Merged 1 of 1", picker.headers[0])
+
+    def test_approve(self) -> None:
+        _, _, _, picker = self.manage(
+            "-A", actions=(("approve", "api#1", "web#3"),), keys="y"
+        )
+        out = picker.results[0][1]
+        self.assertIn("api#1: it is your own", out)
+        self.assertEqual(
+            self.actions(), [("POST", "repos/example-org/web/pulls/3/reviews")]
+        )
+        self.assertIn("Approved 1 of 1", picker.headers[0])
+        self.assertEqual(self.waits, 0)
+
+    def test_approve_declined(self) -> None:
+        _, _, _, picker = self.manage("-A", actions=(("approve", "web#3"),), keys="n")
+        self.assertEqual(self.actions(), [])
+        self.assertIn("Nothing approved", picker.headers[0])
+
+    def test_draft_toggles(self) -> None:
+        _, _, _, picker = self.manage(actions=(("draft", "api#1", "api#2"),))
+        self.assertEqual(
+            self.actions(),
+            [
+                ("MUTATION", "convertPullRequestToDraft"),
+                ("MUTATION", "markPullRequestReadyForReview"),
+            ],
+        )
+        self.assertIn("1 converted to draft, 1 marked ready", picker.headers[0])
+        self.assertIn("1 (draft)", picker.rows[0][0])
+        self.assertNotIn("(draft)", picker.rows[0][1])
+
+    def test_close_and_delete_branches(self) -> None:
+        _, _, _, picker = self.manage(actions=(("close", "api#5"),), keys="d")
+        self.assertEqual(
+            self.actions(),
+            [
+                ("PATCH", "repos/example-org/api/pulls/5"),
+                ("DELETE", "repos/example-org/api/git/refs/heads/topic"),
+            ],
+        )
+        self.assertNotIn("api#5", picker.keys(picker.rows[0]))
+        self.assertIn("Closed 1 of 1", picker.headers[0])
+
+    def test_close_asks_even_with_no_input(self) -> None:
+        _, _, _, picker = self.manage("-I", actions=(("close", "api#5"),), keys="\x1b")
+        self.assertEqual(self.actions(), [])
+        self.assertIn("Nothing closed", picker.headers[0])
+
+    def test_refresh_and_updates(self) -> None:
+        run_main("list")  # learns the owner of the token, so -x works
+        self.client.repos["api"][0]["reviewDecision"] = "CHANGES_REQUESTED"
+        self.client.repos["api"].append(node(9, "New one"))
+        _, _, _, picker = self.manage(
+            "-x", actions=(("refresh", "api#1"), ("update", "quick"))
+        )
+        self.assertIn(("NUMBERS", "api"), self.client.calls)
+        self.assertIn("Refreshed 1 pull request(s)", picker.headers[0])
+        self.assertIn("changes_requested", picker.rows[0][0])
+        self.assertIn("Quick update done", picker.headers[1])
+        self.assertIn("api#9", picker.keys(picker.rows[1]))
+
+    def test_github_errors_are_shown_and_awaited(self) -> None:
+        run_main("list")  # learns the owner of the token, so -x works
+        self.client.down = "GitHub is unreachable"
+        _, _, _, picker = self.manage(
+            "-x", actions=(("refresh", "api#1"), ("draft", "api#1"))
+        )
+        self.assertIn("Refresh failed: 1 of 1 repositories", picker.headers[0])
+        self.assertIn("Failed api#1: GitHub is unreachable", picker.results[1][1])
+        self.assertEqual(self.waits, 2)
+        # without a token the actions say so
+        del os.environ["GITHUB_PAT"]
+        _, _, _, picker = self.manage("-x", actions=(("approve", "api#1"),))
+        self.assertIn("Error: GitHub token not found", picker.headers[0])
+
+    def test_preview_is_read_once(self) -> None:
+        _, _, _, picker = self.manage(
+            actions=(("preview", "api#1"), ("preview", "api#1"))
+        )
+        first, second = picker.results[0][1], picker.results[1][1]
+        self.assertIn("#1 Mine ready", first)
+        self.assertEqual(first, second)
+        self.assertEqual(self.client.calls.count(("GRAPHQL", "api")), 1)
+
+    def test_render_preview(self) -> None:
+        lines = "\n".join(
+            pm.render_preview(
+                {
+                    "number": 7,
+                    "title": "Bump",
+                    "state": "OPEN",
+                    "isDraft": True,
+                    "latestReviews": {
+                        "nodes": [{"author": {"login": "ann"}, "state": "APPROVED"}]
+                    },
+                    "reviewRequests": {
+                        "nodes": [{"requestedReviewer": {"name": "devops"}}]
+                    },
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "nodes": [
+                                                {
+                                                    "name": "test",
+                                                    "conclusion": "FAILURE",
+                                                }
+                                            ]
+                                        },
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    "files": {
+                        "nodes": [{"path": "a.py", "additions": 3, "deletions": 1}]
+                    },
+                    "changedFiles": 4,
+                    "body": "<!-- hidden -->Hello &amp; <b>bye</b>",
+                }
+            )
+        )
+        self.assertIn("open (draft)", lines)
+        self.assertIn("ann: approved", lines)
+        self.assertIn("devops: requested", lines)
+        self.assertIn("failure  test", lines)
+        self.assertIn("+3 -1  a.py", lines)
+        self.assertIn("and 3 more", lines)
+        self.assertIn("Hello & bye", lines)
+        self.assertNotIn("hidden", lines)
+
+    def test_keys_can_be_changed_swapped_and_turned_off(self) -> None:
+        os.environ["PR_MANAGER_KEY_OPEN"] = "ctrl-o"
+        os.environ["PR_MANAGER_KEY_PREVIEW"] = "enter"
+        os.environ["PR_MANAGER_KEY_CLOSE"] = ""
+        _, _, _, picker = self.manage()
+        self.assertEqual(picker.bind("enter"), "toggle-preview")
+        self.assertIn("execute-silent", picker.bind("ctrl-o"))
+        self.assertEqual(picker.bind("alt-x"), "")
+        os.environ["PR_MANAGER_KEY_MERGE"] = "enter"
+        code, _, err, _ = self.manage()
+        self.assertEqual(code, 1)
+        self.assertIn("each picker action needs its own key", err)
+
+    def test_config_lists_the_keys(self) -> None:
+        os.environ["PR_MANAGER_KEY_SORT"] = "ctrl-s"
+        code, out, _ = run_main("config")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"PR_MANAGER_KEY_SORT\s+ctrl-s\s+environment")
+        self.assertRegex(
+            out, r"PR_MANAGER_KEY_MERGE_READY\s+alt-M\s+default, off unless"
+        )
+        self.assertRegex(out, r"PR_MANAGER_SAVE_VIEW\s+false\s+default")
+
+    def test_saved_view(self) -> None:
+        self.manage(actions=(("view", "sort"),))
+        self.assertFalse(pm.view_file_path().exists())
+        self.manage("--save-view", actions=(("view", "sort"), ("view", "reverse")))
+        saved = json.loads(pm.view_file_path().read_text(encoding="utf-8"))
+        self.assertEqual((saved["sort"], saved["reverse"]), ("author", True))
+        _, _, _, picker = self.manage("--save-view")
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("sort=author ▼", header)
+        # the command line changes the saved view
+        os.environ["PR_MANAGER_SAVE_VIEW"] = "true"
+        _, _, _, picker = self.manage("-o", "age")
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("sort=age ▼", header)
+
+    def test_saved_view_tolerates_bad_data(self) -> None:
+        view = pm.View.from_dict({"sort": "nope", "state": "weird", "reverse": "yes"})
+        self.assertEqual((view.sort, view.state, view.reverse), ("repo", "open", False))
+        self.assertEqual(pm.View.from_dict([1, 2]), pm.View())
+
+    def test_fzf_is_required(self) -> None:
+        with mock.patch.object(pm.shutil, "which", return_value=None):
+            code, _, err = run_main("manage")
+        self.assertEqual(code, 1)
+        self.assertIn("manage needs fzf", err)
+        old = subprocess.CompletedProcess([], 0, stdout="0.44.1 (brew)\n")
+        with (
+            mock.patch.object(pm.shutil, "which", return_value="/bin/fzf"),
+            mock.patch.object(pm.subprocess, "run", return_value=old),
+        ):
+            code, _, err = run_main("manage")
+        self.assertIn("fzf 0.56.0 or newer", err)
+
+    def test_fzf_action_delimiters(self) -> None:
+        self.assertEqual(pm.fzf_action("execute", "a b"), "execute(a b)")
+        self.assertEqual(pm.fzf_action("execute", "f(x)"), "execute[f(x)]")
 
 
 if __name__ == "__main__":

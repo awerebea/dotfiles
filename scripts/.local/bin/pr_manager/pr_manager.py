@@ -10,6 +10,7 @@ Commands:
 - sync: refresh the cache from GitHub (prune removed repos, scan the rest)
 - list: show the cached pull requests that match the filters
 - merge: merge the approved and mergeable open pull requests that match
+- manage: browse the cached pull requests in fzf and act on them with keys
 - config: show the settings and where each one comes from
 
 Requirements:
@@ -22,12 +23,15 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import dataclasses
+import html
 import json
 import locale
 import logging
 import os
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,6 +41,7 @@ import textwrap
 import threading
 import time
 import tty
+import webbrowser
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -140,7 +145,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -336,8 +341,62 @@ SETTINGS = (
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
     Setting("PR_MANAGER_DELAY", "delay", "int", DEFAULT_DELAY, "--delay"),
     Setting("PR_MANAGER_NO_INPUT", "no_input", "bool", False, "--no-input"),
+    Setting("PR_MANAGER_SAVE_VIEW", "save_view", "bool", False, "--save-view"),
+    Setting(
+        "PR_MANAGER_ALLOW_MERGE_READY",
+        "allow_merge_ready",
+        "bool",
+        False,
+        "--allow-merge-ready",
+    ),
 )
-CONFIG_KEYS = {s.key for s in SETTINGS} | {GITHUB_TOKEN_ENV, GITHUB_TOKEN_FILE_ENV}
+
+
+@dataclass(frozen=True)
+class KeyAction:
+    """A key of the manage picker: its action, default key, the label of
+    its hint and the hint line it is shown on (pr, list or view)."""
+
+    name: str
+    default: str
+    label: str
+    group: str
+
+    @property
+    def setting(self) -> str:
+        """The environment variable and config file key that sets the key."""
+        return f"PR_MANAGER_KEY_{self.name.upper()}"
+
+
+KEY_ACTIONS = (
+    KeyAction("open", "enter", "open", "pr"),
+    KeyAction("preview", "ctrl-o", "preview", "pr"),
+    KeyAction("copy", "ctrl-y", "copy URL", "pr"),
+    KeyAction("merge", "alt-m", "merge", "pr"),
+    KeyAction("approve", "alt-p", "approve", "pr"),
+    KeyAction("draft", "alt-w", "draft/ready", "pr"),
+    KeyAction("close", "alt-x", "close", "pr"),
+    KeyAction("refresh", "ctrl-r", "refresh", "pr"),
+    KeyAction("select_all", "ctrl-a", "select all", "list"),
+    KeyAction("refresh_shown", "alt-l", "refresh shown", "list"),
+    KeyAction("merge_ready", "alt-M", "merge ready shown", "list"),
+    KeyAction("quick", "alt-u", "quick update", "list"),
+    KeyAction("full", "alt-U", "full update", "list"),
+    KeyAction("sort", "alt-s", "sort", "view"),
+    KeyAction("reverse", "alt-r", "reverse", "view"),
+    KeyAction("state", "alt-o", "state", "view"),
+    KeyAction("status", "alt-v", "status", "view"),
+    KeyAction("mergeable", "alt-g", "mergeable", "view"),
+    KeyAction("ready", "alt-y", "ready", "view"),
+    KeyAction("author", "alt-a", "author", "view"),
+    KeyAction("pick_author", "alt-A", "pick author", "view"),
+    KeyAction("filters", "alt-t", "filters", "view"),
+)
+CONFIG_KEYS = (
+    {s.key for s in SETTINGS}
+    | {GITHUB_TOKEN_ENV, GITHUB_TOKEN_FILE_ENV}
+    | {a.setting for a in KEY_ACTIONS}
+)
 TRUE_VALUES = ("1", "true", "yes", "on")
 FALSE_VALUES = ("0", "false", "no", "off")
 
@@ -525,6 +584,21 @@ def show_config(
             f"  {name:<{name_width}}  {value:<{value_width}}  "
             f"{paint(source, COLOR_BLUE)}".rstrip()
         )
+    if args.command in ("config", "manage"):
+        print(f"\n{paint('Picker keys (manage)', COLOR_BOLD)}")
+        keys = resolve_keys(config)
+        width = max(len(action.setting) for action, _, _ in keys)
+        for action, key, source in keys:
+            if source == "config file":
+                source = (
+                    f"config file ({config_file.name}:{lines.get(action.setting, '?')})"
+                )
+            if action.name == "merge_ready" and not values.get("allow_merge_ready"):
+                source += ", off unless PR_MANAGER_ALLOW_MERGE_READY is true"
+            print(
+                f"  {action.setting:<{width}}  {key or '(off)':<10}  "
+                f"{paint(source, COLOR_BLUE)}  {paint(action.label, COLOR_DIM)}"
+            )
     cache = cache_file_path(
         values.get("cache_file", ""), values.get("org", GITHUB_ORGANIZATION)
     )
@@ -755,7 +829,7 @@ REPO_PRS_QUERY = (
 PR_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-    f"{PR_FIELDS} headRefName headRepository {{ nameWithOwner }} }} }} }}"
+    f"{PR_FIELDS} id headRefName headRepository {{ nameWithOwner }} }} }} }}"
 )
 
 
@@ -967,6 +1041,7 @@ def fetch_pull_request(
     pr = normalize_pr(node)
     pr["head_ref"] = node.get("headRefName") or ""
     pr["head_repo"] = (node.get("headRepository") or {}).get("nameWithOwner") or ""
+    pr["id"] = node.get("id") or ""
     return pr
 
 
@@ -1456,12 +1531,13 @@ def render_table(
     sort: str = "repo",
     reverse: bool = False,
     unicode: bool = True,
+    url: bool = True,
 ) -> list[str]:
     """
     A table of the rows: the sorted column carries an arrow in its header
     (up for ascending, down for descending), the TITLE column takes the width
-    that is left and the URL comes last. Columns named in `hidden` are left
-    out.
+    that is left and the URL comes last (unless not `url`). Columns named in
+    `hidden` are left out. The first two lines are the header and a rule.
     """
     columns: list[tuple[str, Callable[[Row], str], dict[str, str] | None]] = [
         ("REPO", lambda r: r.repo, None),
@@ -1487,17 +1563,15 @@ def render_table(
     widths = [
         max(len(names[i]), *(len(row[i]) for row in cells)) for i in range(len(columns))
     ]
-    url_width = max(len("URL"), *(len(r.pr["url"]) for r in rows))
-    fixed = sum(widths) + 2 * len(widths) + url_width + 2
+    url_width = max(len("URL"), *(len(r.pr["url"]) for r in rows)) if url else 0
+    fixed = sum(widths) + 2 * len(widths) + (url_width + 2 if url else 0)
     longest = max(len("TITLE"), *(len(r.pr["title"]) for r in rows))
     title_width = max(min(longest, width - fixed), 20)
 
     header = "  ".join(f"{n:<{w}}" for n, w in zip(names, widths, strict=True))
-    header += f"  {'TITLE':<{title_width}}  URL"
-    lines = [
-        paint(header, COLOR_BOLD),
-        paint(RULES[unicode] * (len(header) - len("URL") + url_width), COLOR_DIM),
-    ]
+    header += f"  {'TITLE':<{title_width}}" + ("  URL" if url else "")
+    rule = len(header) - len("URL") + url_width if url else len(header)
+    lines = [paint(header, COLOR_BOLD), paint(RULES[unicode] * rule, COLOR_DIM)]
     for row, cell in zip(rows, cells, strict=True):
         parts = []
         for (name, _, palette), w, text in zip(columns, widths, cell, strict=True):
@@ -1513,10 +1587,8 @@ def render_table(
         title = row.pr["title"]
         if len(title) > title_width:
             title = title[: title_width - 3] + "..."
-        lines.append(
-            f"{'  '.join(parts)}  {title:<{title_width}}  "
-            f"{paint(row.pr['url'], COLOR_LINK)}"
-        )
+        line = f"{'  '.join(parts)}  {title:<{title_width}}"
+        lines.append(f"{line}  {paint(row.pr['url'], COLOR_LINK)}" if url else line)
     return lines
 
 
@@ -1949,6 +2021,31 @@ def report_problem(ctx: Context) -> None:
     )
 
 
+def fixed_columns(
+    author: str | None,
+    states: Sequence[str],
+    status: str | None,
+    mergeable: str | None,
+) -> tuple[set[str], list[str]]:
+    """The columns whose value the filters fix, to be left out of the table,
+    and the filters that fix them as `name=value` texts."""
+    fixed: list[str] = []
+    hidden: set[str] = set()
+    if author:
+        hidden.add("author")
+        fixed.append(f"author={author}")
+    if len(states) == 1:
+        hidden.add("state")
+        fixed.append(f"state={states[0]}")
+    if status in ("approved", "pending", "changes", "none"):
+        hidden.add("status")
+        fixed.append(f"status={status}")
+    if mergeable in ("mergeable", "conflicting", "unknown"):
+        hidden.add("mergeable")
+        fixed.append(f"mergeable={mergeable}")
+    return hidden, fixed
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     """List the cached pull requests that match the filters."""
     states = parse_states(args.state)
@@ -1958,22 +2055,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     failed = int(bool(ctx.problem) and args.update in ("quick", "full"))
     rows = sort_rows(rows, args.sort, args.reverse)
 
-    # Columns whose value the filters fix are left out and named instead
-    fixed: list[str] = []
-    hidden: set[str] = set()
-    if author:
-        hidden.add("author")
-        fixed.append(f"author={author}")
-    if len(states) == 1:
-        hidden.add("state")
-        fixed.append(f"state={states[0]}")
-    if args.status in ("approved", "pending", "changes", "none"):
-        hidden.add("status")
-        fixed.append(f"status={args.status}")
-    if args.mergeable in ("mergeable", "conflicting", "unknown"):
-        hidden.add("mergeable")
-        fixed.append(f"mergeable={args.mergeable}")
-
+    hidden, fixed = fixed_columns(author, states, args.status, args.mergeable)
     if fixed:
         print(paint(f"Filters: {', '.join(fixed)}", COLOR_DIM))
     if not rows:
@@ -2198,6 +2280,1189 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Interactive manager (manage): one fzf session over the cache
+# ---------------------------------------------------------------------------
+#
+# fzf runs once for the whole session. The view keys (sort, filters, author)
+# call this script back (`_manage DIR view ACTION`) through fzf's transform:
+# it changes the view kept in the session directory DIR, writes the rows and
+# the header there and answers with the fzf actions that reload them. The
+# pull request actions (merge, approve, ...) run the script with fzf's
+# execute, which hands it the terminal, then reload the list the same way.
+# --id-nth keeps the cursor and the selection on the same pull requests
+# across reloads.
+
+FZF_MIN_VERSION = (0, 56, 0)  # --id-nth
+FZF_CANCELLED = 130
+FZF_NO_MATCH = 1
+FZF_GUTTER = 3  # columns fzf takes for its pointer and marker
+
+# The values the view keys go through; the first one is the default
+STATE_CYCLE = ("open", "merged", "closed", "all")
+STATUS_CYCLE = ("any", "approved", "pending", "changes", "none")
+MERGEABLE_CYCLE = ("any", "mergeable", "conflicting", "unknown")
+# Authors of the view besides a login (logins cannot contain '@')
+AUTHOR_ME = "@me"
+AUTHOR_ALL = "@all"
+LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$")
+# The regex filters the filters key edits: view field -> label
+VIEW_FILTERS = {
+    "repo": "repo",
+    "exclude_repo": "exclude-repo",
+    "title": "title",
+    "exclude_title": "exclude-title",
+}
+HINT_GROUPS = {"pr": "PR", "list": "List", "view": "View"}
+PREVIEW_BODY_LINES = 60
+PREVIEW_FILES = 100
+CLIPBOARDS = (
+    ("pbcopy",),
+    ("wl-copy",),
+    ("xclip", "-selection", "clipboard"),
+    ("xsel", "--clipboard", "--input"),
+)
+
+
+@dataclass
+class View:
+    """What the manage picker shows: filters, author and order."""
+
+    sort: str = "repo"
+    reverse: bool = False
+    state: str = "open"  # a STATE_CYCLE value or states joined by commas
+    status: str = "any"
+    mergeable: str = "any"
+    ready: bool = False  # open, approved, mergeable and not a draft
+    author: str = AUTHOR_ME  # AUTHOR_ME, AUTHOR_ALL or a login
+    login: str = ""  # the last login picked, which the author key offers
+    repo: str = ""
+    exclude_repo: str = ""
+    title: str = ""
+    exclude_title: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Any) -> View:
+        """A view from saved data, keeping the defaults for what is missing
+        or invalid (a view saved by another version still loads)."""
+        view = cls()
+        if not isinstance(data, dict):
+            return view
+        for name, default in vars(cls()).items():
+            value = data.get(name)
+            if isinstance(value, type(default)):
+                setattr(view, name, value)
+        if view.sort not in SORT_FIELDS:
+            view.sort = "repo"
+        if view.status not in STATUS_CYCLE and view.status not in STATUS_FILTERS:
+            view.status = "any"
+        if view.mergeable not in MERGEABLE_CYCLE and (
+            view.mergeable not in MERGEABLE_FILTERS
+        ):
+            view.mergeable = "any"
+        try:
+            parse_states([view.state])
+        except AppError:
+            view.state = "open"
+        return view
+
+    def states(self) -> list[str]:
+        """The pull request states shown."""
+        return ["open"] if self.ready else parse_states([self.state])
+
+    def describe(self, login: str, unicode: bool) -> str:
+        """The view in one line, such as `author=me state=open sort=repo ^`."""
+        if self.author == AUTHOR_ALL:
+            who = "all"
+        elif self.author == AUTHOR_ME:
+            who = f"me ({login})" if login else "me"
+        else:
+            who = self.author
+        parts = [f"author={who}"]
+        if self.ready:
+            parts.append("ready (open, approved, mergeable, not draft)")
+        else:
+            parts += [
+                f"state={self.state}",
+                f"status={self.status}",
+                f"mergeable={self.mergeable}",
+            ]
+        parts.append(f"sort={self.sort} {SORT_ARROWS[unicode][self.reverse]}")
+        parts += [
+            f"{label}=/{getattr(self, name)}/"
+            for name, label in VIEW_FILTERS.items()
+            if getattr(self, name)
+        ]
+        return "  ".join(parts)
+
+
+def cycle(values: Sequence[str], current: str) -> str:
+    """The value after `current` in `values` (the first after the last, or
+    when `current` is not one of them)."""
+    index = values.index(current) if current in values else -1
+    return values[(index + 1) % len(values)]
+
+
+def change_view(view: View, action: str) -> View:
+    """The view after a view key was pressed."""
+    if action == "sort":
+        return dataclasses.replace(view, sort=cycle(SORT_FIELDS, view.sort))
+    if action == "reverse":
+        return dataclasses.replace(view, reverse=not view.reverse)
+    if action == "ready":
+        return dataclasses.replace(view, ready=not view.ready)
+    # Changing a filter that the ready view fixes leaves the ready view
+    if action == "state":
+        return dataclasses.replace(
+            view, ready=False, state=cycle(STATE_CYCLE, view.state)
+        )
+    if action == "status":
+        return dataclasses.replace(
+            view, ready=False, status=cycle(STATUS_CYCLE, view.status)
+        )
+    if action == "mergeable":
+        return dataclasses.replace(
+            view, ready=False, mergeable=cycle(MERGEABLE_CYCLE, view.mergeable)
+        )
+    if action == "author":
+        authors = [AUTHOR_ME, AUTHOR_ALL] + ([view.login] if view.login else [])
+        return dataclasses.replace(view, author=cycle(authors, view.author))
+    raise AppError(f"Unknown view action '{action}'")
+
+
+def view_args(args: argparse.Namespace, view: View) -> argparse.Namespace:
+    """A copy of the arguments with the filters of the view, as the
+    functions shared with list and merge expect them."""
+    ns = argparse.Namespace(**vars(args))
+    for name in VIEW_FILTERS:
+        setattr(ns, name, getattr(view, name) or None)
+    ns.status = None if view.status == "any" else view.status
+    ns.mergeable = None if view.mergeable == "any" else view.mergeable
+    if view.ready:
+        ns.status, ns.mergeable = "approved", "mergeable"
+    ns.all_authors = view.author == AUTHOR_ALL
+    ns.author = None if view.author in (AUTHOR_ME, AUTHOR_ALL) else view.author
+    return ns
+
+
+def initial_view(args: argparse.Namespace, saved: View | None) -> View:
+    """The view to start with: the saved one (or the default), changed by
+    the options given on the command line."""
+    view = saved or View()
+    if args.sort is not None:
+        view.sort = args.sort
+    if args.reverse is not None:
+        view.reverse = args.reverse
+    if args.state:
+        states = parse_states(args.state)
+        view.state = "all" if len(states) == len(PR_STATES) else ",".join(states)
+        view.ready = False
+    for name, value in (("status", args.status), ("mergeable", args.mergeable)):
+        if value is not None:
+            setattr(view, name, value)
+            view.ready = False
+    if args.ready:
+        view.ready = True
+    if args.all_authors:
+        view.author = AUTHOR_ALL
+    elif args.author:
+        view.author = AUTHOR_ME if args.author == "@me" else args.author
+        if view.author != AUTHOR_ME:
+            view.login = view.author
+    for name in VIEW_FILTERS:
+        if getattr(args, name):
+            setattr(view, name, getattr(args, name))
+    return view
+
+
+def view_file_path() -> Path:
+    """Where the view is kept between runs (with --save-view)."""
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / PROG_NAME / "view.json"
+
+
+def load_saved_view() -> View | None:
+    """The view saved by an earlier run, or None (an unreadable file is
+    ignored with a warning)."""
+    path = view_file_path()
+    if not path.is_file():
+        return None
+    try:
+        return View.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        warn(f"Ignoring the saved view {path}: {exc}")
+        return None
+
+
+def save_view(view: View) -> None:
+    """Keep the view for the next run."""
+    path = view_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(vars(view), indent=1, sort_keys=True), encoding="utf-8")
+    logging.info("Saved the view to %s", path)
+
+
+def resolve_keys(config: dict[str, str]) -> list[tuple[KeyAction, str, str]]:
+    """
+    The key of each picker action and where it comes from: the environment,
+    then the config file, then the default. An empty value turns the action
+    off.
+
+    Raises:
+        AppError: If two actions have the same key
+    """
+    keys: list[tuple[KeyAction, str, str]] = []
+    for action in KEY_ACTIONS:
+        if action.setting in os.environ:
+            key, source = os.environ[action.setting].strip(), "environment"
+        elif action.setting in config:
+            key, source = config[action.setting].strip(), "config file"
+        else:
+            key, source = action.default, "default"
+        keys.append((action, key, source))
+    seen: dict[str, str] = {}
+    for action, key, _ in keys:
+        if key and key in seen:
+            raise AppError(
+                f"{action.setting} and {seen[key]} are both '{key}'; "
+                "each picker action needs its own key"
+            )
+        seen[key] = action.setting
+    return keys
+
+
+def active_keys(args: argparse.Namespace) -> dict[str, str]:
+    """Action -> key of the actions the picker offers."""
+    return {
+        action.name: key
+        for action, key, _ in resolve_keys(args.config_values)
+        if key and (action.name != "merge_ready" or args.allow_merge_ready)
+    }
+
+
+def hint_lines(keys: dict[str, str]) -> list[str]:
+    """The key hints of the header, one line per group of actions."""
+    lines = []
+    for group, title in HINT_GROUPS.items():
+        hints = [
+            f"{paint(keys[a.name], COLOR_GREEN_BOLD)} {a.label}"
+            for a in KEY_ACTIONS
+            if a.group == group and a.name in keys
+        ]
+        if group == "list":
+            hints.insert(0, f"{paint('tab', COLOR_GREEN_BOLD)} select")
+        lines.append(f"{paint(f'{title}:', COLOR_BOLD)} {'  '.join(hints)}")
+    return lines
+
+
+def view_author(view: View, ctx: Context) -> str | None:
+    """
+    The author of the view: None for everyone, a login, or the owner of the
+    token (remembered in the cache, asked from GitHub when it is not).
+
+    Raises:
+        AppError: If the owner is needed but cannot be found out
+    """
+    if view.author == AUTHOR_ALL:
+        return None
+    if view.author != AUTHOR_ME:
+        return view.author
+    login = str(ctx.cache.get("login") or "")
+    if login:
+        return login
+    if ctx.client is not None:
+        login = ctx.client.login()
+        ctx.cache["login"] = login
+        save_cache(ctx.cache_file, ctx.cache, touch=False)
+        return login
+    raise AppError("The owner of the token is not known yet; pick an author")
+
+
+def view_rows(args: argparse.Namespace, ctx: Context, view: View) -> list[Row]:
+    """The cached pull requests of the view, in its order."""
+    author = view_author(view, ctx)
+    rows = select_pull_requests(ctx.cache, view_args(args, view), view.states(), author)
+    if view.ready:
+        rows = [r for r in rows if not r.pr["draft"]]
+    return sort_rows(rows, view.sort, view.reverse)
+
+
+def row_key(row: Row) -> str:
+    """The identity of a row in the picker: repo#number."""
+    return f"{row.repo}#{row.pr['number']}"
+
+
+def render_picker(
+    rows: Sequence[Row],
+    view: View,
+    ctx: Context,
+    keys: dict[str, str],
+    width: int,
+    unicode: bool,
+    message: str = "",
+) -> tuple[list[str], str]:
+    """
+    The picker lines (`repo#number<TAB>url<TAB>table row`; fzf shows the
+    third field) and the header: the view, a message, the key hints and the
+    table header.
+    """
+    login = str(ctx.cache.get("login") or "")
+    hidden, _ = fixed_columns(
+        None if view.author == AUTHOR_ALL else view.author,
+        view.states(),
+        "approved" if view.ready else view.status,
+        "mergeable" if view.ready else view.mergeable,
+    )
+    updated = ctx.cache.get("updated_at") or ""
+    age = f"cache updated {format_age(updated)} ago" if updated else "cache empty"
+    count = f"{len(rows)} pull request(s), {age}"
+    header = [
+        (
+            f"{paint(view.describe(login, unicode), COLOR_YELLOW_BOLD)}  "
+            f"{paint(count, COLOR_DIM)}"
+        ),
+    ]
+    if message:
+        header.append(message)
+    header += hint_lines(keys)
+    lines: list[str] = []
+    if rows:
+        table = render_table(
+            rows, hidden, width, view.sort, view.reverse, unicode, url=False
+        )
+        header += table[:2]
+        lines = [
+            f"{row_key(row)}\t{row.pr['url']}\t{line}"
+            for row, line in zip(rows, table[2:], strict=True)
+        ]
+    else:
+        header.append(paint("No pull requests match the view", COLOR_DIM))
+    return lines, "\n".join(header)
+
+
+# ---------------------------------------------------------------------------
+# The session directory shared by the picker and the actions it runs
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Session:
+    """The state of a manage session, kept in its directory."""
+
+    path: Path
+    argv: list[str]
+    view: View
+    color: bool
+    unicode: bool
+    message: str = ""
+
+    @property
+    def rows_file(self) -> Path:
+        return self.path / "rows.txt"
+
+    @property
+    def header_file(self) -> Path:
+        return self.path / "header.txt"
+
+    def preview_file(self, key: str) -> Path:
+        return self.path / "preview" / key.replace("/", "_")
+
+    def save(self) -> None:
+        data = {
+            "argv": self.argv,
+            "view": vars(self.view),
+            "color": self.color,
+            "unicode": self.unicode,
+            "message": self.message,
+        }
+        (self.path / "session.json").write_text(json.dumps(data), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> Session:
+        try:
+            data = json.loads((path / "session.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AppError(f"Cannot read the manage session {path}: {exc}") from exc
+        return cls(
+            path,
+            list(data["argv"]),
+            View.from_dict(data["view"]),
+            bool(data["color"]),
+            bool(data["unicode"]),
+            str(data.get("message") or ""),
+        )
+
+    def forget_previews(self, keys: Sequence[str]) -> None:
+        """Drop the cached previews of pull requests that changed."""
+        for key in keys:
+            self.preview_file(key).unlink(missing_ok=True)
+
+
+def picker_width() -> int:
+    """The width of the picker's list: fzf tells the commands it runs."""
+    columns = os.environ.get("FZF_COLUMNS", "")
+    width = int(columns) if columns.isdigit() else shutil.get_terminal_size().columns
+    return max(width - FZF_GUTTER, 40)
+
+
+def write_picker(
+    session: Session, args: argparse.Namespace, ctx: Context, keys: dict[str, str]
+) -> list[str]:
+    """Write the rows and the header of the view; returns the rows."""
+    message = session.message
+    try:
+        rows = view_rows(args, ctx, session.view)
+    except AppError as exc:
+        rows, message = [], paint(f"Error: {exc}", COLOR_RED_BOLD)
+    if message and not message.startswith("\033"):
+        message = paint(message, COLOR_BLUE)
+    lines, header = render_picker(
+        rows, session.view, ctx, keys, picker_width(), session.unicode, message
+    )
+    session.rows_file.write_text("".join(f"{line}\n" for line in lines), "utf-8")
+    session.header_file.write_text(header, "utf-8")
+    return lines
+
+
+def fzf_action(name: str, command: str) -> str:
+    """An fzf action with an argument, such as execute(...), using the first
+    pair of delimiters that does not occur in the argument."""
+    for opening, closing in ("()", "[]", "<>", "~~", "!!", "@@", "##", "%%", "^^"):
+        if closing not in command and opening not in command:
+            return f"{name}{opening}{command}{closing}"
+    raise AppError(f"Cannot pass this command to fzf: {command}")
+
+
+def find_fzf() -> str:
+    """
+    The fzf executable.
+
+    Raises:
+        AppError: If it is missing or older than FZF_MIN_VERSION
+    """
+    fzf = shutil.which("fzf")
+    if fzf is None:
+        raise AppError("manage needs fzf (https://github.com/junegunn/fzf)")
+    result = subprocess.run(
+        [fzf, "--version"], capture_output=True, text=True, check=False
+    )
+    found = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", result.stdout.strip())
+    version = tuple(int(part or 0) for part in found.groups()) if found else (0,)
+    if version < FZF_MIN_VERSION:
+        wanted = ".".join(map(str, FZF_MIN_VERSION))
+        raise AppError(
+            f"manage needs fzf {wanted} or newer (found {result.stdout.strip()})"
+        )
+    return fzf
+
+
+def url_opener() -> str | None:
+    """The command that opens a URL in the browser, if there is one."""
+    if sys.platform == "darwin":
+        return shutil.which("open")
+    return shutil.which("xdg-open")
+
+
+def clipboard_command() -> list[str] | None:
+    """The command that copies its standard input to the clipboard."""
+    for command in CLIPBOARDS:
+        path = shutil.which(command[0])
+        if path:
+            return [path, *command[1:]]
+    return None
+
+
+def fzf_command(
+    fzf: str,
+    session: Session,
+    keys: dict[str, str],
+    header: str,
+) -> list[str]:
+    """The fzf command line of the picker."""
+    script = Path(__file__).resolve()
+    helper = " ".join(
+        shlex.quote(part)
+        for part in (sys.executable, str(script), "_manage", str(session.path))
+    )
+    show = f"transform:{helper} show"
+    binds = ["ctrl-t:toggle+down", f"resize:{show}"]
+
+    def item(action: str) -> str:
+        """Run an action on the selected rows (the current one when none is)
+        in the terminal, then show the list again."""
+        command = f"{helper} {action} {{+1}}"
+        return f"{fzf_action('execute', command)}+clear-multi+{show}"
+
+    actions: dict[str, str] = {
+        "preview": "toggle-preview",
+        "select_all": "toggle-all",
+        "merge": item("merge"),
+        "approve": item("approve"),
+        "draft": item("draft"),
+        "close": item("close"),
+        "refresh": item("refresh"),
+        "refresh_shown": f"select-all+{item('refresh')}",
+        "merge_ready": f"select-all+{item('merge-ready')}",
+        "quick": f"{fzf_action('execute', f'{helper} update quick')}+{show}",
+        "full": f"{fzf_action('execute', f'{helper} update full')}+{show}",
+        "pick_author": f"{fzf_action('execute', f'{helper} pick-author')}+{show}",
+        "filters": f"{fzf_action('execute', f'{helper} filters')}+{show}",
+    }
+    for name in ("sort", "reverse", "state", "status", "mergeable", "ready", "author"):
+        actions[name] = f"transform:{helper} view {name}"
+    opener = url_opener()
+    if opener:
+        loop = f'for u in {{+2}}; do {shlex.quote(opener)} "$u"; done'
+        actions["open"] = fzf_action("execute-silent", loop)
+    else:
+        actions["open"] = fzf_action("execute-silent", f"{helper} open {{+2}}")
+    clipboard = clipboard_command()
+    if clipboard:
+        copy = f"printf '%s\\n' {{+2}} | {shlex.join(clipboard)}"
+        actions["copy"] = fzf_action("execute-silent", copy)
+    binds += [f"{key}:{actions[name]}" for name, key in keys.items() if name in actions]
+    return [
+        fzf,
+        "--ansi",
+        "--layout=reverse",
+        "--multi",
+        "--no-sort",
+        "--cycle",
+        "--with-shell=sh -c",
+        "--delimiter=\t",
+        "--with-nth=3..",
+        "--id-nth=1",
+        "--prompt=PR> ",
+        f"--header={header}",
+        f"--preview={helper} preview {{1}}",
+        "--preview-window=right,50%,hidden,wrap",
+        *(f"--bind={bind}" for bind in binds),
+    ]
+
+
+def cmd_manage(args: argparse.Namespace) -> int:
+    """Browse and act on the cached pull requests in fzf."""
+    fzf = find_fzf()
+    keys = active_keys(args)
+    view = initial_view(args, load_saved_view() if args.save_view else None)
+    ctx = open_context(args, args.update)
+    # The update the mode asks for, for the starting view (as list does)
+    prepare_rows(view_args(args, view), ctx, view.states(), args.update)
+    message = ""
+    if ctx.problem:
+        message = paint(
+            f"Could not update from GitHub: {ctx.problem}; the data may be stale",
+            COLOR_YELLOW_BOLD,
+        )
+    session_dir = Path(tempfile.mkdtemp(prefix="pr-manager-"))
+    try:
+        (session_dir / "preview").mkdir()
+        session = Session(
+            session_dir,
+            list(args.argv),
+            view,
+            stream_colored(sys.stderr, args.color),
+            unicode_ok(sys.stderr),
+            message,
+        )
+        COLOR.stdout = session.color
+        session.save()
+        lines = write_picker(session, args, ctx, keys)
+        session.message = ""
+        session.save()
+        command = fzf_command(fzf, session, keys, session.header_file.read_text())
+        result = subprocess.run(
+            command,
+            input="".join(f"{line}\n" for line in lines),
+            text=True,
+            check=False,
+        )
+        if result.returncode not in (0, FZF_NO_MATCH, FZF_CANCELLED):
+            raise AppError(f"fzf failed (exit code {result.returncode})")
+        if args.save_view:
+            save_view(Session.load(session_dir).view)
+    finally:
+        shutil.rmtree(session_dir, ignore_errors=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# The commands the picker runs (`_manage DIR ACTION ...`)
+# ---------------------------------------------------------------------------
+
+
+def helper_args(session: Session) -> argparse.Namespace:
+    """The settings of the session's command line, resolved again."""
+    parser, _ = build_parser(color=False)
+    args, _ = parser.parse_known_args(session.argv)
+    config_file, explicit = config_path(args.config)
+    args.config_values = load_config(config_file, explicit, quiet=True)
+    resolve_settings(args, args.config_values)
+    args.argv = session.argv
+    COLOR.stdout = COLOR.stderr = session.color
+    configure_logging(args.log_level)
+    return args
+
+
+def rows_of_keys(ctx: Context, keys: Sequence[str]) -> list[Row]:
+    """The cached rows of repo#number keys, in order (unknown ones left out)."""
+    rows = []
+    for key in keys:
+        repo, _, number = key.rpartition("#")
+        entry = ctx.cache["repos"].get(repo)
+        if not entry or not number.isdigit():
+            continue
+        rows += [Row(repo, pr) for pr in entry["prs"] if pr["number"] == int(number)]
+    return rows
+
+
+def not_ready_reason(pr: dict[str, Any]) -> str:
+    """Why a cached pull request cannot be merged ('' when it can)."""
+    if pr["state"] != "open":
+        return f"it is {pr['state']}"
+    if pr["draft"]:
+        return "it is a draft"
+    if pr["status"] != "approved":
+        return f"it is not approved (status={pr['status'] or 'none'})"
+    if pr["mergeable"] != "mergeable":
+        return f"it is not mergeable (mergeable={pr['mergeable'] or '?'})"
+    return ""
+
+
+def skip_rows(rows: Sequence[Row], reason: Callable[[Row], str]) -> list[Row]:
+    """The rows without a reason to skip them; the others are named."""
+    kept = []
+    for row in rows:
+        why = reason(row)
+        if why:
+            print(f"{paint('Skipped', COLOR_YELLOW)} {row_key(row)}: {why}")
+        else:
+            kept.append(row)
+    return kept
+
+
+def act_merge(
+    session: Session,
+    args: argparse.Namespace,
+    ctx: Context,
+    rows: list[Row],
+    quiet: bool,
+) -> None:
+    """Merge the ready rows; `quiet` counts the others instead of naming
+    them. Asks for each one unless --no-input."""
+    if quiet:
+        ready = [r for r in rows if not not_ready_reason(r.pr)]
+        if len(ready) < len(rows):
+            print(f"{len(rows) - len(ready)} shown pull request(s) are not ready")
+        rows = ready
+    else:
+        rows = skip_rows(rows, lambda r: not_ready_reason(r.pr))
+    if not rows:
+        session.message = "Nothing to merge"
+        print("Nothing to merge")
+        return
+    print(f"\nPull requests to merge: {len(rows)}")
+    print_plan(rows)
+    merged = merge_rows(ctx, args, rows, asking=not args.no_input)
+    session.forget_previews([row_key(r) for r in rows])
+    session.message = f"Merged {len(merged)} of {len(rows)} pull request(s)"
+
+
+def confirm_batch(question: str, args: argparse.Namespace) -> bool:
+    """One yes/no question for a whole batch (yes with --no-input)."""
+    if args.no_input:
+        return True
+    return ask(question, {"y": "yes"}, "[y]es / [N]o") == "yes"
+
+
+def act_approve(
+    session: Session, args: argparse.Namespace, ctx: Context, rows: list[Row]
+) -> bool:
+    """Approve the open rows (GitHub refuses one's own pull requests)."""
+    client = ctx.client
+    assert client is not None
+    login = (
+        view_author(dataclasses.replace(session.view, author=AUTHOR_ME), ctx) or ""
+    ).lower()
+    rows = skip_rows(
+        rows,
+        lambda r: (
+            f"it is {r.pr['state']}"
+            if r.pr["state"] != "open"
+            else "it is your own"
+            if login and r.pr["author"].lower() == login
+            else ""
+        ),
+    )
+    if not rows:
+        session.message = "Nothing to approve"
+        return True
+    print(f"\nPull requests to approve: {len(rows)}")
+    print_plan(rows)
+    if not confirm_batch(f"\nApprove {len(rows)} pull request(s)?", args):
+        session.message = "Nothing approved"
+        return True
+    approved = 0
+    failed = False
+    for row in rows:
+        path = f"repos/{args.org}/{row.repo}/pulls/{row.pr['number']}/reviews"
+        try:
+            client.rest("POST", path, json={"event": "APPROVE"})
+        except AppError as exc:
+            print(f"{paint('Failed', COLOR_RED_BOLD)} {row_key(row)}: {exc}")
+            failed = True
+            continue
+        approved += 1
+        print(f"{paint('Approved', COLOR_GREEN_BOLD)} {row_key(row)}")
+    refresh_pull_requests(client, ctx, args, rows, session.view.states())
+    session.forget_previews([row_key(r) for r in rows])
+    session.message = f"Approved {approved} of {len(rows)} pull request(s)"
+    return not failed and not ctx.problem
+
+
+DRAFT_MUTATION = (
+    "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+    "{ pullRequest { isDraft } } }"
+)
+READY_MUTATION = (
+    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+    "{ pullRequest { isDraft } } }"
+)
+
+
+def act_draft(
+    session: Session, args: argparse.Namespace, ctx: Context, rows: list[Row]
+) -> bool:
+    """Turn open drafts into ready pull requests and the others into drafts."""
+    client = ctx.client
+    assert client is not None
+    rows = skip_rows(
+        rows, lambda r: f"it is {r.pr['state']}" if r.pr["state"] != "open" else ""
+    )
+    done = {"draft": 0, "ready": 0}
+    failed = False
+    for row in rows:
+        try:
+            live = fetch_pull_request(client, args.org, row.repo, row.pr["number"])
+            if live is None:
+                raise AppError("not found")
+            to_draft = not live["draft"]
+            client.graphql(
+                DRAFT_MUTATION if to_draft else READY_MUTATION, {"id": live["id"]}
+            )
+        except AppError as exc:
+            print(f"{paint('Failed', COLOR_RED_BOLD)} {row_key(row)}: {exc}")
+            failed = True
+            continue
+        row.pr["draft"] = to_draft
+        done["draft" if to_draft else "ready"] += 1
+        what = "Converted to draft" if to_draft else "Marked ready for review"
+        print(f"{paint(what, COLOR_GREEN_BOLD)} {row_key(row)}")
+    save_cache(ctx.cache_file, ctx.cache, touch=False)
+    session.forget_previews([row_key(r) for r in rows])
+    session.message = (
+        f"{done['draft']} converted to draft, {done['ready']} marked ready for review"
+    )
+    return not failed
+
+
+def act_close(
+    session: Session, args: argparse.Namespace, ctx: Context, rows: list[Row]
+) -> bool:
+    """Close the open rows after one question, which can also have their
+    branches deleted (only branches of the same repository)."""
+    client = ctx.client
+    assert client is not None
+    rows = skip_rows(
+        rows, lambda r: f"it is {r.pr['state']}" if r.pr["state"] != "open" else ""
+    )
+    if not rows:
+        session.message = "Nothing to close"
+        return True
+    print(f"\nPull requests to close: {len(rows)}")
+    print_plan(rows)
+    answer = ask(
+        f"\nClose {len(rows)} pull request(s)?",
+        {"y": "close", "d": "close and delete branches"},
+        "[y]es / [d] yes and delete the branches / [N]o",
+    )
+    if answer == "no":
+        session.message = "Nothing closed"
+        return True
+    closed = 0
+    for row in rows:
+        path = f"repos/{args.org}/{row.repo}/pulls/{row.pr['number']}"
+        try:
+            live = fetch_pull_request(client, args.org, row.repo, row.pr["number"])
+            client.rest("PATCH", path, json={"state": "closed"})
+        except AppError as exc:
+            print(f"{paint('Failed', COLOR_RED_BOLD)} {row_key(row)}: {exc}")
+            continue
+        closed += 1
+        row.pr["state"] = "closed"
+        print(f"{paint('Closed', COLOR_GREEN_BOLD)} {row_key(row)}")
+        if answer != "close" and live and live["head_ref"]:
+            if live["head_repo"].lower() != f"{args.org}/{row.repo}".lower():
+                print(f"  the branch is in {live['head_repo']}; left alone")
+                continue
+            try:
+                client.rest(
+                    "DELETE",
+                    f"repos/{args.org}/{row.repo}/git/refs/heads/{live['head_ref']}",
+                )
+                print(f"  deleted the branch {live['head_ref']}")
+            except AppError as exc:
+                warn(f"the branch {live['head_ref']} was not deleted: {exc}")
+    save_cache(ctx.cache_file, ctx.cache, touch=False)
+    session.forget_previews([row_key(r) for r in rows])
+    session.message = f"Closed {closed} of {len(rows)} pull request(s)"
+    return closed == len(rows)
+
+
+def act_refresh(
+    session: Session, args: argparse.Namespace, ctx: Context, rows: list[Row]
+) -> bool:
+    """Read the rows from GitHub again."""
+    client = ctx.client
+    assert client is not None
+    refresh_pull_requests(client, ctx, args, rows, session.view.states())
+    session.forget_previews([row_key(r) for r in rows])
+    session.message = f"Refreshed {len(rows)} pull request(s)"
+    if ctx.problem:
+        session.message = paint(f"Refresh failed: {ctx.problem}", COLOR_RED_BOLD)
+    return not ctx.problem
+
+
+def act_update(
+    session: Session, args: argparse.Namespace, ctx: Context, mode: str
+) -> bool:
+    """A quick or full update for the author, states and repositories of
+    the view."""
+    view = session.view
+    ns = view_args(args, view)
+    update_cache(ns, ctx, mode, view.states(), view_author(view, ctx))
+    shutil.rmtree(session.path / "preview", ignore_errors=True)
+    (session.path / "preview").mkdir(exist_ok=True)
+    session.message = f"{mode.capitalize()} update done"
+    if ctx.problem:
+        session.message += f" with problems: {ctx.problem}"
+    return not ctx.problem
+
+
+def run_fzf_prompt(options: list[str], lines: Sequence[str]) -> tuple[int, list[str]]:
+    """Run a small fzf picker on the terminal; returns its exit code and
+    output lines (the query first, with --print-query)."""
+    result = subprocess.run(
+        [find_fzf(), "--ansi", "--layout=reverse", "--height=40%", *options],
+        input="".join(f"{line}\n" for line in lines),
+        stdout=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    return result.returncode, result.stdout.rstrip("\n").split("\n")
+
+
+def act_pick_author(session: Session, ctx: Context) -> None:
+    """Pick the author of the view among the cached ones, or type a login."""
+    counts: dict[str, int] = {}
+    for entry in ctx.cache["repos"].values():
+        for pr in entry["prs"]:
+            counts[pr["author"]] = counts.get(pr["author"], 0) + 1
+    lines = [
+        f"{login}\t{count} cached pull request(s)"
+        for login, count in sorted(counts.items(), key=lambda i: (-i[1], i[0].lower()))
+    ]
+    code, output = run_fzf_prompt(
+        [
+            "--print-query",
+            "--delimiter=\t",
+            "--prompt=Author> ",
+            (
+                "--header=Enter: pick, or type a login that is not listed; "
+                f"Esc: keep {session.view.author}"
+            ),
+        ],
+        lines,
+    )
+    if code == FZF_CANCELLED:
+        return
+    query, chosen = output[0].strip(), output[1:] if len(output) > 1 else []
+    login = chosen[0].split("\t", 1)[0] if chosen and chosen[0] else query
+    if not login:
+        return
+    if not LOGIN_RE.match(login):
+        print(f"Not a GitHub login: {login}")
+        wait_for_key()
+        return
+    session.view.author = session.view.login = login
+    session.message = f"Showing the pull requests of {login}"
+
+
+def act_filters(session: Session, args: argparse.Namespace) -> None:
+    """Edit the regex filters of the view, one at a time, until Esc."""
+    while True:
+        view = session.view
+        width = max(len(label) for label in VIEW_FILTERS.values())
+        lines = [
+            f"{name}\t{label:<{width}}  {getattr(view, name) or paint('(none)', COLOR_DIM)}"
+            for name, label in VIEW_FILTERS.items()
+        ]
+        code, output = run_fzf_prompt(
+            [
+                "--delimiter=\t",
+                "--with-nth=2..",
+                "--prompt=Filter> ",
+                "--header=Enter: edit (extended regex, empty clears it); Esc: done",
+            ],
+            lines,
+        )
+        if code != 0 or not output[0]:
+            return
+        name = output[0].split("\t", 1)[0]
+        label = VIEW_FILTERS[name]
+        code, output = run_fzf_prompt(
+            [
+                "--print-query",
+                f"--query={getattr(view, name)}",
+                f"--prompt={label}> ",
+                "--header=Enter: set; Esc: cancel",
+            ],
+            [],
+        )
+        if code == FZF_CANCELLED:
+            continue
+        value = output[0]
+        try:
+            compile_pattern(value, args.ignore_case, f"--{label}")
+        except AppError as exc:
+            print(exc)
+            wait_for_key()
+            continue
+        setattr(view, name, value)
+        session.message = f"{label}={value}" if value else f"{label} cleared"
+
+
+PREVIEW_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { "
+    "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+    "number title url state isDraft createdAt updatedAt author { login } "
+    "baseRefName headRefName reviewDecision mergeable mergeStateStatus "
+    "additions deletions changedFiles body "
+    "reviewRequests(first: 20) { nodes { requestedReviewer { "
+    "... on User { login } ... on Team { name } } } } "
+    "latestReviews(first: 20) { nodes { author { login } state } } "
+    "commits(last: 1) { nodes { commit { statusCheckRollup { state "
+    "contexts(first: 50) { nodes { "
+    "... on CheckRun { name conclusion status } "
+    "... on StatusContext { context state } } } } } } } "
+    f"files(first: {PREVIEW_FILES}) {{ nodes {{ path additions deletions }} }} "
+    "} } }"
+)
+CHECK_COLORS = {
+    "success": COLOR_GREEN,
+    "neutral": COLOR_DIM,
+    "skipped": COLOR_DIM,
+    "failure": COLOR_RED,
+    "error": COLOR_RED,
+    "timed_out": COLOR_RED,
+    "cancelled": COLOR_YELLOW,
+    "action_required": COLOR_YELLOW,
+    "pending": COLOR_YELLOW,
+    "expected": COLOR_YELLOW,
+}
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+BLANK_LINES_RE = re.compile(r"\n\s*\n(\s*\n)+")
+
+
+def render_preview(node: dict[str, Any]) -> list[str]:
+    """The preview of a pull request: state, branches, reviews, checks,
+    files and the start of its description."""
+
+    def low(value: Any) -> str:
+        return str(value or "").lower()
+
+    author = (node.get("author") or {}).get("login") or "ghost"
+    state = low(node.get("state")) + (" (draft)" if node.get("isDraft") else "")
+    lines = [
+        paint(f"#{node['number']} {node.get('title') or ''}", COLOR_BOLD),
+        paint(node.get("url") or "", COLOR_LINK),
+        "",
+        f"State      {paint(state, STATE_COLORS.get(low(node.get('state')), ''))}",
+        f"Author     {author}",
+        f"Branches   {node.get('headRefName')} -> {node.get('baseRefName')}",
+        (
+            f"Created    {format_age(node.get('createdAt') or '')} ago, updated "
+            f"{format_age(node.get('updatedAt') or '')} ago"
+        ),
+        f"Review     {low(node.get('reviewDecision')) or 'none'}",
+        (
+            f"Mergeable  {low(node.get('mergeable')) or '?'} "
+            f"(merge state: {low(node.get('mergeStateStatus')) or '?'})"
+        ),
+        (
+            f"Changes    +{node.get('additions', 0)} -{node.get('deletions', 0)} "
+            f"in {node.get('changedFiles', 0)} file(s)"
+        ),
+    ]
+    reviews = (node.get("latestReviews") or {}).get("nodes") or []
+    requests_ = (node.get("reviewRequests") or {}).get("nodes") or []
+    if reviews or requests_:
+        lines += ["", paint("Reviews", COLOR_BOLD)]
+        for review in reviews:
+            who = (review.get("author") or {}).get("login") or "ghost"
+            lines.append(f"  {who}: {low(review.get('state'))}")
+        for request in requests_:
+            reviewer = request.get("requestedReviewer") or {}
+            lines.append(
+                f"  {reviewer.get('login') or reviewer.get('name') or '?'}: requested"
+            )
+    commits = (node.get("commits") or {}).get("nodes") or []
+    rollup = ((commits[0].get("commit") or {}) if commits else {}).get(
+        "statusCheckRollup"
+    ) or {}
+    if rollup:
+        overall = low(rollup.get("state"))
+        lines += [
+            "",
+            f"{paint('Checks', COLOR_BOLD)} {paint(overall, CHECK_COLORS.get(overall, ''))}",
+        ]
+        for check in (rollup.get("contexts") or {}).get("nodes") or []:
+            name = check.get("name") or check.get("context") or "?"
+            result = low(
+                check.get("conclusion") or check.get("status") or check.get("state")
+            )
+            lines.append(f"  {paint(result, CHECK_COLORS.get(result, ''))}  {name}")
+    files = (node.get("files") or {}).get("nodes") or []
+    if files:
+        lines += ["", paint("Files", COLOR_BOLD)]
+        lines += [
+            f"  {paint('+' + str(f.get('additions', 0)), COLOR_GREEN)} "
+            f"{paint('-' + str(f.get('deletions', 0)), COLOR_RED)}  {f.get('path')}"
+            for f in files
+        ]
+        if (node.get("changedFiles") or 0) > len(files):
+            lines.append(f"  ... and {node['changedFiles'] - len(files)} more")
+    # Descriptions are Markdown that often holds HTML (bots); show it as text
+    body = HTML_COMMENT_RE.sub("", (node.get("body") or "").replace("\r", ""))
+    body = BLANK_LINES_RE.sub("\n\n", html.unescape(HTML_TAG_RE.sub("", body)))
+    body = body.strip()
+    if body:
+        text = body.split("\n")
+        lines += ["", paint("Description", COLOR_BOLD), *text[:PREVIEW_BODY_LINES]]
+        if len(text) > PREVIEW_BODY_LINES:
+            lines.append(
+                paint(f"... {len(text) - PREVIEW_BODY_LINES} more lines", COLOR_DIM)
+            )
+    return lines
+
+
+def act_preview(session: Session, args: argparse.Namespace, key: str) -> None:
+    """Print the preview of one pull request, read from GitHub once per
+    session (until an action changes the pull request)."""
+    cached = session.preview_file(key)
+    if cached.is_file():
+        print(cached.read_text(encoding="utf-8"), end="")
+        return
+    repo, _, number = key.rpartition("#")
+    try:
+        token = get_github_token(args.token, args.token_file, args.config_values)
+        data = make_client(token).graphql(
+            PREVIEW_QUERY, {"owner": args.org, "name": repo, "number": int(number)}
+        )
+        node = (data.get("repository") or {}).get("pullRequest")
+        if not node:
+            raise AppError(f"{key} was not found")
+    except (AppError, ValueError) as exc:
+        print(f"No preview: {exc}")
+        return
+    text = "".join(f"{line}\n" for line in render_preview(node))
+    cached.parent.mkdir(exist_ok=True)
+    cached.write_text(text, encoding="utf-8")
+    print(text, end="")
+
+
+def reload_actions(session: Session) -> str:
+    """The fzf actions that show the rows and header written last."""
+    rows = shlex.quote(str(session.rows_file))
+    header = shlex.quote(str(session.header_file))
+    return f"{fzf_action('reload', f'cat {rows}')}+" + fzf_action(
+        "transform-header", f"cat {header}"
+    )
+
+
+ITEM_ACTIONS = ("merge", "merge-ready", "approve", "draft", "close", "refresh")
+
+
+def manage_helper(argv: Sequence[str]) -> int:
+    """
+    `_manage DIR ACTION [ARG...]`, what the picker runs: show (write the
+    view and answer with the fzf actions that show it), view NAME, preview
+    KEY, open URL..., pick-author, filters, update quick|full, and the
+    actions on repo#number keys (ITEM_ACTIONS).
+    """
+    if len(argv) < 2:
+        raise AppError("usage: _manage DIR ACTION [ARG...]")
+    session = Session.load(Path(argv[0]))
+    action, rest = argv[1], list(argv[2:])
+    args = helper_args(session)
+    if action == "preview":
+        act_preview(session, args, rest[0] if rest else "")
+        return 0
+    if action == "open":
+        for url in rest:
+            webbrowser.open(url)
+        return 0
+    if action in ("show", "view"):
+        if action == "view":
+            session.view = change_view(session.view, rest[0] if rest else "")
+            session.message = ""
+        ctx = open_context(args, "offline")
+        write_picker(session, args, ctx, active_keys(args))
+        session.message = ""
+        session.save()
+        print(reload_actions(session))
+        return 0
+
+    # The rest runs in the terminal (fzf's execute) and changes the session;
+    # `quiet` goes back to the list at once, otherwise a key press is awaited
+    # so that the output can be read
+    quiet = True
+    try:
+        if action == "pick-author":
+            act_pick_author(session, open_context(args, "offline"))
+        elif action == "filters":
+            act_filters(session, args)
+        else:
+            ctx = open_context(args, "offline", live=True)
+            if action == "update" and rest and rest[0] in ("quick", "full"):
+                quiet = act_update(session, args, ctx, rest[0])
+            elif action in ITEM_ACTIONS:
+                rows = rows_of_keys(ctx, rest)
+                if action in ("merge", "merge-ready"):
+                    act_merge(session, args, ctx, rows, action == "merge-ready")
+                    quiet = False
+                elif action == "approve":
+                    quiet = act_approve(session, args, ctx, rows)
+                elif action == "draft":
+                    quiet = act_draft(session, args, ctx, rows)
+                elif action == "close":
+                    quiet = act_close(session, args, ctx, rows)
+                else:
+                    quiet = act_refresh(session, args, ctx, rows)
+            else:
+                raise AppError(f"Unknown manage action '{action}'")
+    except AppError as exc:
+        report(str(exc))
+        session.message = paint(f"Error: {exc}", COLOR_RED_BOLD)
+        quiet = False
+    finally:
+        session.save()
+    if not quiet:
+        wait_for_key()
+    return 0
+
+
 def cmd_config(args: argparse.Namespace) -> int:  # pragma: no cover - handled in main
     """Placeholder: the config command is answered by main() before settings resolve."""
     raise AssertionError("unreachable")
@@ -2207,6 +3472,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "sync": cmd_sync,
     "list": cmd_list,
     "merge": cmd_merge,
+    "manage": cmd_manage,
     "config": cmd_config,
 }
 
@@ -2574,18 +3840,19 @@ def build_parser(
             "  %(prog)s list   # your open pull requests\n"
             "  %(prog)s list -A -S approved -m mergeable   # everyone's ready\n"
             "  %(prog)s merge -n   # preview what would be merged\n"
+            "  %(prog)s manage   # browse and act on your pull requests in fzf\n"
             "  %(prog)s config   # settings and where each one comes from\n\n"
             "Settings are taken from the command line, then from environment variables "
             "(PR_MANAGER_COLOR, _CONFIG, _ORG, _CACHE_FILE, _WORKERS, _DELAY, "
-            "_NO_INPUT), "
+            "_NO_INPUT, _SAVE_VIEW, _ALLOW_MERGE_READY, _KEY_<ACTION>), "
             "then from the config file (KEY=VALUE lines using the same names), then "
             f"built-in defaults. The token is read from -K/--token-file, "
             f"{GITHUB_TOKEN_FILE_ENV} "
             f"or {GITHUB_TOKEN_ENV} (also as config file keys)."
         ),
         **command_kwargs(
-            f"List and merge pull requests across the {GITHUB_ORGANIZATION} GitHub "
-            f"organization."
+            f"List, browse and merge pull requests across the {GITHUB_ORGANIZATION} "
+            "GitHub organization."
         ),
     )
     add_version(parser)
@@ -2725,6 +3992,96 @@ def build_parser(
         "--input",
     )
 
+    manage = add_command(
+        "manage",
+        "Browse and act on pull requests in fzf",
+        "Show the cached pull requests in fzf and act on them with keys: open, "
+        "preview, merge, approve, close, toggle draft and refresh the selected ones "
+        "(Tab selects several), update the cache, and change the view (sort, "
+        "state, review status, mergeability, author, regex filters) on the fly "
+        "from the cache. The options set the starting view. Keys can be changed "
+        "with PR_MANAGER_KEY_<ACTION> (see the config command); fzf 0.56 or newer "
+        "is needed.",
+        (
+            "   # your open pull requests",
+            "-A --ready   # everyone's pull requests ready to merge",
+            "-o age -R --save-view   # oldest first; remember the view on exit",
+            "-I -d 30   # merge without questions, 30 seconds apart",
+        ),
+    )
+    add_filter_arguments(manage)
+    add_state_argument(manage, "Default: open.")
+    viewing = manage.add_argument_group("Starting view")
+    viewing.add_argument(
+        "-S",
+        "--status",
+        choices=tuple(STATUS_FILTERS),
+        help="Review status: approved, pending, changes, none, not-approved",
+    )
+    viewing.add_argument(
+        "-m",
+        "--mergeable",
+        choices=tuple(MERGEABLE_FILTERS),
+        help="Mergeability: mergeable, conflicting, unknown, not-mergeable",
+    )
+    viewing.add_argument(
+        "-o",
+        "--sort",
+        choices=SORT_FIELDS,
+        default=None,
+        help="Sort by this column (default: repo)",
+    )
+    viewing.add_argument(
+        "-R",
+        "--reverse",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Reverse the sort order",
+    )
+    viewing.add_argument(
+        "--ready",
+        action="store_true",
+        help="Only open, approved, mergeable pull requests that are not drafts",
+    )
+    add_toggle(
+        viewing,
+        ("--save-view",),
+        "save_view",
+        "Start from the view saved by the last run and save it on exit, in "
+        "${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json; options still "
+        "change it (env: PR_MANAGER_SAVE_VIEW, default: false)",
+        "--no-save-view",
+    )
+    acting = manage.add_argument_group("Actions")
+    add_toggle(
+        acting,
+        ("--allow-merge-ready",),
+        "allow_merge_ready",
+        "Offer the key that merges every ready pull request shown (alt-M; env: "
+        "PR_MANAGER_ALLOW_MERGE_READY, default: false)",
+        "--no-allow-merge-ready",
+    )
+    acting.add_argument(
+        "-d",
+        "--delay",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            f"Seconds to wait between merges (env: PR_MANAGER_DELAY, default: "
+            f"{DEFAULT_DELAY})"
+        ),
+    )
+    add_toggle(
+        acting,
+        ("-I", "--no-input"),
+        "no_input",
+        "Merge and approve without asking (the key press is the confirmation; "
+        "closing still asks); env: PR_MANAGER_NO_INPUT",
+        "--input",
+    )
+
     add_command(
         "config",
         "Show the settings and where each one comes from",
@@ -2761,6 +4118,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    if argv and argv[0] == "_manage":
+        try:
+            return manage_helper(argv[1:])
+        except AppError as exc:
+            report(str(exc))
+            return exc.code
+        except KeyboardInterrupt:
+            return 130
+
     leaf = leaves.get(argv[0], parser) if argv else parser
     reject_short_equals(leaf, argv, SHORT_VALUE_OPTS)
     args, extras = parser.parse_known_args(argv)
@@ -2769,6 +4135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         leaf.error(f"unrecognized arguments: {' '.join(extras)}")
 
     resolve_color(mode)
+    args.argv = argv
     try:
         config_file, explicit = config_path(args.config)
         lines: dict[str, int] = {}
