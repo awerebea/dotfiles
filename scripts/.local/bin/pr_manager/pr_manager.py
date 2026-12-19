@@ -34,6 +34,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -146,7 +147,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -1817,6 +1818,8 @@ def stop_on_interrupt(client: Client, futures: Iterable[Future[Any]]) -> Iterato
     except KeyboardInterrupt:
         cancel_all(futures)
         client.stop("Interrupted")
+        end_progress()
+        print(f"{stamp()} Stopping; waiting for the requests under way")
         raise
 
 
@@ -3149,15 +3152,66 @@ def fzf_command(
     ]
 
 
+def open_list_after_interrupt() -> bool:
+    """
+    After Ctrl-C stopped the update manage starts with: whether to open the
+    list with what is cached (Enter) or to exit (q, Esc or Ctrl-C again).
+    """
+    print(
+        f"\n{paint('Update interrupted.', COLOR_YELLOW_BOLD)} Enter: open the list "
+        "with the cached data to change the view; Ctrl-C or q: exit ",
+        end="",
+        flush=True,
+    )
+    try:
+        while True:
+            key = read_key()
+            if key in ("\r", "\n"):
+                return True
+            if key in ("q", "Q", "\x1b", "\x04"):
+                return False
+    except (OSError, termios.error):  # no terminal to ask on
+        return False
+    finally:
+        print()
+
+
+@contextlib.contextmanager
+def interrupts_left_to_children() -> Iterator[None]:
+    """
+    Let Ctrl-C reach only fzf and the action it runs, not this process, which
+    would end the session. A handler, unlike SIG_IGN, is not inherited.
+    """
+    previous = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def cmd_manage(args: argparse.Namespace) -> int:
     """Browse and act on the cached pull requests in fzf."""
     fzf = find_fzf()
     keys = active_keys(args)
     view = initial_view(args, load_saved_view() if args.save_view else None)
     ctx = open_context(args, args.update)
-    # The update the mode asks for, for the starting view (as list does)
-    prepare_rows(view_args(args, view), ctx, view.states(), args.update)
     message = ""
+    # The update the mode asks for, for the starting view (as list does)
+    try:
+        if args.update != "offline" and sys.stdout.isatty():
+            hint = "Updating the starting view; Ctrl-C stops it to change the view"
+            print(paint(hint, COLOR_DIM))
+        prepare_rows(view_args(args, view), ctx, view.states(), args.update)
+    except KeyboardInterrupt as exc:
+        # A second Ctrl-C while the first one was still stopping the update
+        again = isinstance(exc.__context__, KeyboardInterrupt)
+        if again or not open_list_after_interrupt():
+            raise
+        message = paint(
+            "Update interrupted; showing the cached data. Change the view, then "
+            "update it",
+            COLOR_YELLOW_BOLD,
+        )
     if ctx.problem:
         message = paint(
             f"Could not update from GitHub: {ctx.problem}; the data may be stale",
@@ -3180,12 +3234,13 @@ def cmd_manage(args: argparse.Namespace) -> int:
         session.message = ""
         session.save()
         command = fzf_command(fzf, session, keys, session.header_file.read_text())
-        result = subprocess.run(
-            command,
-            input="".join(f"{line}\n" for line in lines),
-            text=True,
-            check=False,
-        )
+        with interrupts_left_to_children():
+            result = subprocess.run(
+                command,
+                input="".join(f"{line}\n" for line in lines),
+                text=True,
+                check=False,
+            )
         if result.returncode not in (0, FZF_NO_MATCH, FZF_CANCELLED):
             raise AppError(f"fzf failed (exit code {result.returncode})")
         if args.save_view:
@@ -3778,6 +3833,10 @@ def manage_helper(argv: Sequence[str]) -> int:
         report(str(exc))
         session.message = paint(f"Error: {exc}", COLOR_RED_BOLD)
         quiet = False
+    except KeyboardInterrupt:
+        # Back to the list; what an action did before is worth reading first
+        session.message = paint("Interrupted", COLOR_YELLOW_BOLD)
+        quiet = action not in ITEM_ACTIONS or action == "refresh"
     finally:
         session.save()
     if not quiet:

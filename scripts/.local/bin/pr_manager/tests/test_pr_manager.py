@@ -1882,6 +1882,48 @@ class ManageTests(IsolatedTestCase):
         self.assertIn("\n  pr-manager sync -s closed,merged -N -w 4\n", header)
         self.assertNotIn("incomplete", picker.headers[0])  # state=open
 
+    def test_interrupted_start_opens_the_list_on_enter(self) -> None:
+        run_main("list")  # learns the owner of the token
+        with mock.patch.object(pm, "update_cache", side_effect=KeyboardInterrupt):
+            code, out, _, picker = self.manage(
+                "--save-view", actions=(("view", "state"),), keys="x\r"
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("Update interrupted", out)
+            self.assertIn("api#1", picker.input)
+            header = next(a for a in picker.command if a.startswith("--header="))
+            self.assertIn("Update interrupted; showing the cached data", header)
+            saved = json.loads(pm.view_file_path().read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "merged")
+            code, _, _, picker = self.manage(keys="q")
+            self.assertEqual((code, picker.command), (130, []))
+            with mock.patch.object(
+                pm, "open_list_after_interrupt", side_effect=KeyboardInterrupt
+            ):
+                code, _, _, picker = self.manage()
+            self.assertEqual((code, picker.command), (130, []))
+
+    def test_second_interrupt_while_stopping_exits(self) -> None:
+        def twice(*_: Any) -> None:
+            try:
+                raise KeyboardInterrupt
+            finally:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(pm, "update_cache", side_effect=twice):
+            code, _, _, picker = self.manage()  # no key is asked for
+        self.assertEqual((code, picker.command), (130, []))
+
+    def test_interrupted_actions_return_to_the_list(self) -> None:
+        with mock.patch.object(pm, "act_update", side_effect=KeyboardInterrupt):
+            _, _, _, picker = self.manage(actions=(("update", "full"),))
+        self.assertEqual(picker.results[0][0], 0)
+        self.assertIn("Interrupted", picker.headers[0])
+        self.assertEqual(self.waits, 0)
+        with mock.patch.object(pm, "act_merge", side_effect=KeyboardInterrupt):
+            self.manage(actions=(("merge", "api#1"),))
+        self.assertEqual(self.waits, 1)  # what was merged stays readable
+
     def test_preview_is_read_once(self) -> None:
         _, _, _, picker = self.manage(
             actions=(("preview", "api#1"), ("preview", "api#1"))
