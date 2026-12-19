@@ -137,7 +137,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -501,11 +501,12 @@ def show_config(
     config: dict[str, str],
     lines: dict[str, int],
 ) -> int:
-    """The report of the `config` command and --show-config."""
+    """The report of the `config` command (every setting) and --show-config
+    (the settings of the command it is appended to)."""
     rows: list[tuple[str, str, str]] = []
     values: dict[str, Any] = {}
     for setting in SETTINGS:
-        if not hasattr(args, setting.dest):
+        if args.command != "config" and not hasattr(args, setting.dest):
             continue
         value, source = setting_source(setting, args, config, lines, config_file.name)
         values[setting.dest] = value

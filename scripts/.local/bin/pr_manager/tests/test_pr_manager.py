@@ -333,6 +333,17 @@ class ConfigTests(IsolatedTestCase):
             out, r"PR_MANAGER_WORKERS\s+3\s+config file \(pr-manager.conf:1\)"
         )
 
+    def test_config_shows_the_settings_of_every_command(self) -> None:
+        self.write_config("PR_MANAGER_DELAY=7\n")
+        code, out, _ = run_main("config")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"PR_MANAGER_DELAY\s+7\s+config file")
+        self.assertRegex(out, r"PR_MANAGER_UPDATE\s+lazy\s+default")
+        self.assertRegex(out, r"PR_MANAGER_NO_INPUT\s+false\s+default")
+        # a command line shows only the settings of its command
+        _, out, _ = run_main("sync", "--show-config")
+        self.assertNotIn("PR_MANAGER_DELAY", out)
+
     def test_token_is_never_shown(self) -> None:
         code, out, _ = run_main("config")
         self.assertEqual(code, 0)
