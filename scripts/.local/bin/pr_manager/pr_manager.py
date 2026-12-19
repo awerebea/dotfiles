@@ -27,13 +27,16 @@ import locale
 import logging
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import threading
 import time
+import tty
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -137,7 +140,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.3.2"
+__version__ = "2.4.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -1994,30 +1997,90 @@ def cmd_list(args: argparse.Namespace) -> int:
     return failed
 
 
-def confirm(question: str, args: argparse.Namespace) -> bool:
-    """Ask a yes/no question (default no); -y answers yes."""
-    if args.yes:
-        return True
-    if args.no_input or not sys.stdin.isatty():
-        raise AppError(
-            "Cannot ask for confirmation without a terminal; pass -y/--yes or "
-            "-n/--dry-run"
-        )
+# A key pressed at ask() -> the answer (Enter and any other key: no)
+ANSWER_KEYS = {"y": "yes", "a": "all", "q": "quit", "\x1b": "quit", "\x04": "quit"}
+ANSWER_HINT = "[y]es / [N]o / [a]ll / [q]uit or Esc"
+ESCAPE_DRAIN = 0.05  # seconds to wait for the rest of an escape sequence
+
+
+def read_key() -> str:
+    """
+    Read one key press from the terminal without waiting for Enter (stdin
+    when it is a terminal, otherwise /dev/tty). An escape sequence, such as
+    an arrow key, counts as Escape.
+
+    Raises:
+        OSError: If there is no terminal to read from
+    """
+    with contextlib.ExitStack() as stack:
+        if sys.stdin.isatty():
+            fd = sys.stdin.fileno()
+        else:
+            fd = os.open("/dev/tty", os.O_RDONLY)
+            stack.callback(os.close, fd)
+        saved = termios.tcgetattr(fd)
+        stack.callback(termios.tcsetattr, fd, termios.TCSADRAIN, saved)
+        tty.setcbreak(fd)
+        key = os.read(fd, 1).decode(errors="replace")
+        if key == "\x1b":
+            while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
+                os.read(fd, 16)
+        return key
+
+
+def ask(
+    question: str,
+    keys: dict[str, str] | None = None,
+    hint: str = ANSWER_HINT,
+    default: str = "no",
+) -> str:
+    """
+    Ask a question answered by one key press and return the answer: by
+    default yes (y), no (n, Enter), all (a: yes to this and the rest) or quit
+    (q, Esc: no to this and the rest). Ctrl-C interrupts as usual.
+
+    Raises:
+        AppError: If there is no terminal to read the answer from
+    """
+    print(f"{question} {paint(hint, COLOR_DIM)} ", end="", flush=True)
     try:
-        answer = input(f"{question} [y/N]: ")
-    except EOFError:
-        return False
-    return answer.strip().lower() in ("y", "yes")
+        key = read_key()
+    except (OSError, termios.error) as exc:
+        print()
+        raise AppError(f"Cannot read the answer from the terminal: {exc}") from exc
+    answer = (keys or ANSWER_KEYS).get(key.lower(), default)
+    print(answer)
+    return answer
 
 
-def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -> bool:
+def wait_for_key(message: str = "Press any key to continue") -> None:
+    """Wait for a key press (nothing to wait for without a terminal)."""
+    print(f"\n{paint(message, COLOR_DIM)} ", end="", flush=True)
+    with contextlib.suppress(OSError, termios.error):
+        read_key()
+    print()
+
+
+def print_plan(rows: Sequence[Row]) -> None:
+    """The numbered pull requests an action is about to go through."""
+    width = len(str(len(rows)))
+    for index, row in enumerate(rows, start=1):
+        label = paint(f"{row.repo}#{row.pr['number']}", COLOR_BLUE_BOLD)
+        print(f"  {index:>{width}}. {label}  {row.pr['title']}")
+        print(f"  {' ' * width}  {paint(row.pr['url'], COLOR_LINK)}")
+
+
+def merge_one(
+    ctx: Context, args: argparse.Namespace, row: Row, position: str, asking: bool
+) -> tuple[str, bool]:
     """
     Merge one pull request after checking its live state: still open,
-    approved and mergeable. Its branch is deleted when it lives in the same
-    repository.
+    approved and mergeable; while `asking`, only if the answer is yes. Its
+    branch is deleted when it lives in the same repository.
 
     Returns:
-        True if it was merged
+        The outcome (merged, skipped, failed or quit) and whether to go on
+        asking (an answer of all stops it)
     """
     client = ctx.client
     assert client is not None
@@ -2029,7 +2092,7 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
     if live is None or live["state"] != "open":
         print(f"{stamp()} {paint('Skipped', COLOR_YELLOW)}: no longer open")
         remove_cached_pr(ctx.cache, row.repo, pr["number"])
-        return False
+        return "skipped", asking
     if live["status"] != "approved" or live["mergeable"] != "mergeable":
         print(
             f"{stamp()} {paint('Skipped', COLOR_YELLOW)}: no longer approved and "
@@ -2037,16 +2100,21 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
             f"(status={live['status'] or 'none'}, mergeable={live['mergeable'] or '?'})"
         )
         pr.update(status=live["status"], mergeable=live["mergeable"])
-        return False
-    if not confirm("  Merge this pull request?", args):
-        print(f"{stamp()} {paint('Skipped', COLOR_YELLOW)}")
-        return False
+        return "skipped", asking
+    if asking:
+        answer = ask("  Merge this pull request?")
+        if answer == "quit":
+            return "quit", asking
+        if answer == "no":
+            print(f"{stamp()} {paint('Skipped', COLOR_YELLOW)}")
+            return "skipped", asking
+        asking = answer != "all"
     path = f"repos/{args.org}/{row.repo}/pulls/{pr['number']}"
     try:
         client.rest("PUT", f"{path}/merge", json={"merge_method": "merge"})
     except AppError as exc:
         print(f"{stamp()} {paint('Failed', COLOR_RED_BOLD)}: {exc}", file=sys.stderr)
-        return False
+        return "failed", asking
     print(f"{stamp()} {paint('Merged', COLOR_GREEN_BOLD)}")
     remove_cached_pr(ctx.cache, row.repo, pr["number"])
     if (
@@ -2060,11 +2128,56 @@ def merge_one(ctx: Context, args: argparse.Namespace, row: Row, position: str) -
             )
         except AppError as exc:
             warn(f"merged, but the branch {live['head_ref']} was not deleted: {exc}")
-    return True
+    return "merged", asking
+
+
+def merge_rows(
+    ctx: Context, args: argparse.Namespace, rows: Sequence[Row], asking: bool
+) -> list[str]:
+    """
+    Merge the rows in order, waiting --delay seconds after each merge that
+    is not the last; while `asking`, each one is confirmed first (see ask()).
+    The cache is saved at the end, also when interrupted.
+
+    Returns:
+        The URLs of the merged pull requests
+    """
+    merged: list[str] = []
+    started = time.monotonic()
+    try:
+        for index, row in enumerate(rows, start=1):
+            outcome, asking = merge_one(
+                ctx, args, row, f"[{index}/{len(rows)}]", asking
+            )
+            if outcome == "quit":
+                left = len(rows) - index + 1
+                print(
+                    f"{stamp()} {paint('Cancelled', COLOR_YELLOW)}: {left} pull "
+                    "request(s) left alone"
+                )
+                break
+            if outcome == "merged":
+                merged.append(row.pr["url"])
+                if index < len(rows) and args.delay:
+                    print(f"{stamp()} Waiting {args.delay}s before the next one")
+                    time.sleep(args.delay)
+    finally:
+        save_cache(ctx.cache_file, ctx.cache)
+    elapsed = int(time.monotonic() - started)
+    print(f"\nMerged {len(merged)} of {len(rows)} pull request(s) in {elapsed}s")
+    for url in merged:
+        print(f"  {url}")
+    return merged
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
     """Merge the approved and mergeable open pull requests that match."""
+    asking = not args.yes and not args.dry_run
+    if asking and (args.no_input or not sys.stdin.isatty()):
+        raise AppError(
+            "Cannot ask for confirmation without a terminal; pass -y/--yes or "
+            "-n/--dry-run"
+        )
     ctx = open_context(args, args.update, live=not args.dry_run)
     args.status = "approved"
     args.mergeable = "mergeable"
@@ -2077,27 +2190,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
     print(f"Approved and mergeable open pull requests of {who}: {len(rows)}")
     if not rows:
         return 0
-    for row in rows:
-        print(f"  {row.pr['url']}")
+    print_plan(rows)
     if args.dry_run:
         print(f"\n{paint('[DRY RUN]', COLOR_YELLOW_BOLD)} Nothing was merged.")
         return 0
-
-    merged: list[str] = []
-    started = time.monotonic()
-    try:
-        for index, row in enumerate(rows, start=1):
-            if merge_one(ctx, args, row, f"[{index}/{len(rows)}]"):
-                merged.append(row.pr["url"])
-                if index < len(rows) and args.delay:
-                    print(f"{stamp()} Waiting {args.delay}s before the next one")
-                    time.sleep(args.delay)
-    finally:
-        save_cache(ctx.cache_file, ctx.cache)
-    elapsed = int(time.monotonic() - started)
-    print(f"\nMerged {len(merged)} of {len(rows)} pull request(s) in {elapsed}s")
-    for url in merged:
-        print(f"  {url}")
+    merge_rows(ctx, args, rows, asking)
     return 0
 
 

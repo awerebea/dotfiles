@@ -735,15 +735,47 @@ class MergeTests(IsolatedTestCase):
         self.assertEqual(code, 1)
         self.assertIn("pass -y/--yes", err)
 
-    def test_prompt_answers(self) -> None:
+    def answer(self, *keys: str, argv: tuple[str, ...] = ("-d", "0")) -> str:
+        """Run merge answering the prompts with these key presses."""
         with (
             mock.patch.object(sys.stdin, "isatty", return_value=True),
-            mock.patch("builtins.input", side_effect=["y", "n"]),
+            mock.patch.object(pm, "read_key", side_effect=list(keys)) as read_key,
         ):
-            code, out, _ = run_main("merge", "-d", "0")
+            code, out, _ = run_main("merge", *argv)
         self.assertEqual(code, 0)
+        self.assertEqual(read_key.call_count, len(keys))
+        return out
+
+    def test_prompt_answers(self) -> None:
+        out = self.answer("y", "n")
         self.assertEqual(len(self.merges()), 2)  # one merge and its branch
         self.assertIn("Merged 1 of 2", out)
+
+    def test_plan_is_shown_before_the_first_question(self) -> None:
+        out = self.answer("n", "\r")
+        self.assertLess(out.index("2. web#3"), out.index("Merge this pull request?"))
+        self.assertIn("Merged 0 of 2", out)
+
+    def test_all_merges_the_rest_without_asking(self) -> None:
+        out = self.answer("a")
+        self.assertIn("Merged 2 of 2", out)
+
+    def test_escape_cancels_the_rest(self) -> None:
+        out = self.answer("\x1b")
+        self.assertIn("2 pull request(s) left alone", out)
+        self.assertIn("Merged 0 of 2", out)
+        self.assertEqual(self.merges(), [])
+
+    def test_quit_after_a_merge_keeps_it(self) -> None:
+        out = self.answer("y", "q")
+        self.assertIn("1 pull request(s) left alone", out)
+        self.assertIn("Merged 1 of 2", out)
+
+    def test_no_input_refuses_before_any_change(self) -> None:
+        code, _, err = run_main("merge", "--no-input")
+        self.assertEqual(code, 1)
+        self.assertIn("pass -y/--yes", err)
+        self.assertEqual(self.client.calls, [])
 
     def test_filters_apply(self) -> None:
         _, out, _ = run_main("merge", "-n", "-r", "^web$")
