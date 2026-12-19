@@ -147,7 +147,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -401,6 +401,7 @@ KEY_ACTIONS = (
     KeyAction("merge_ready", "alt-M", "merge ready shown", "list"),
     KeyAction("quick", "alt-u", "quick update", "list"),
     KeyAction("full", "alt-U", "full update", "list"),
+    KeyAction("save_view", "alt-S", "save view on exit", "list"),
     KeyAction("sort", "alt-s", "sort", "view"),
     KeyAction("reverse", "alt-r", "reverse", "view"),
     KeyAction("state", "alt-o", "state", "view"),
@@ -2832,22 +2833,27 @@ def active_keys(args: argparse.Namespace) -> dict[str, str]:
     }
 
 
-def hint_lines(keys: dict[str, str]) -> list[str]:
+def hint_lines(keys: dict[str, str], save_view: bool) -> list[str]:
     """The key hints of the header, one line per group of actions: the
-    group in bold blue, the keys in bold yellow and their labels dim."""
+    group in bold blue, the keys in bold yellow and their labels dim. The
+    key that switches saving the view shows whether it is on."""
     lines = []
     for group, title in HINT_GROUPS.items():
         hints = [
             (keys[a.name], a.label)
             for a in KEY_ACTIONS
-            if a.group == group and a.name in keys
+            if a.group == group and a.name in keys and a.name != "save_view"
         ]
         if group == "list":
             hints.insert(0, ("tab", "select"))
-        text = "  ".join(
+        texts = [
             f"{paint(key, COLOR_YELLOW_BOLD)} {paint(label, COLOR_DIM)}"
             for key, label in hints
-        )
+        ]
+        if group == "list" and "save_view" in keys:
+            state = paint_pair("save-view", "on" if save_view else "off")
+            texts.append(f"{paint(keys['save_view'], COLOR_YELLOW_BOLD)} {state}")
+        text = "  ".join(texts)
         lines.append(f"{paint(f'{title}:', COLOR_BLUE_BOLD)} {text}")
     return lines
 
@@ -2897,6 +2903,7 @@ def render_picker(
     width: int,
     unicode: bool,
     message: str = "",
+    save_view: bool = False,
 ) -> tuple[list[str], str]:
     """
     The picker lines (`repo#number<TAB>url<TAB>table row`; fzf shows the
@@ -2919,7 +2926,7 @@ def render_picker(
     ]
     if message:
         header.append(message)
-    header += hint_lines(keys)
+    header += hint_lines(keys, save_view)
     lines: list[str] = []
     if rows:
         table = render_table(
@@ -2952,6 +2959,7 @@ class Session:
     color: bool
     unicode: bool
     message: str = ""
+    save_view: bool = False  # on exit; the save view key switches it
 
     @property
     def rows_file(self) -> Path:
@@ -2971,6 +2979,7 @@ class Session:
             "color": self.color,
             "unicode": self.unicode,
             "message": self.message,
+            "save_view": self.save_view,
         }
         (self.path / "session.json").write_text(json.dumps(data), encoding="utf-8")
 
@@ -2987,6 +2996,7 @@ class Session:
             bool(data["color"]),
             bool(data["unicode"]),
             str(data.get("message") or ""),
+            bool(data.get("save_view")),
         )
 
     def forget_previews(self, keys: Sequence[str]) -> None:
@@ -3026,7 +3036,14 @@ def write_picker(
             painted = [paint(line, COLOR_YELLOW) for line in notice]
             message = "\n".join([message, *painted] if message else painted)
     lines, header = render_picker(
-        rows, session.view, ctx, keys, picker_width(), session.unicode, message
+        rows,
+        session.view,
+        ctx,
+        keys,
+        picker_width(),
+        session.unicode,
+        message,
+        session.save_view,
     )
     session.rows_file.write_text("".join(f"{line}\n" for line in lines), "utf-8")
     session.header_file.write_text(header, "utf-8")
@@ -3119,6 +3136,7 @@ def fzf_command(
     }
     for name in ("sort", "reverse", "state", "status", "mergeable", "ready", "author"):
         actions[name] = f"transform:{helper} view {name}"
+    actions["save_view"] = f"transform:{helper} save-view"
     opener = url_opener()
     if opener:
         loop = f'for u in {{+2}}; do {shlex.quote(opener)} "$u"; done'
@@ -3227,6 +3245,7 @@ def cmd_manage(args: argparse.Namespace) -> int:
             stream_colored(sys.stderr, args.color),
             unicode_ok(sys.stderr),
             message,
+            args.save_view,
         )
         COLOR.stdout = session.color
         session.save()
@@ -3243,8 +3262,9 @@ def cmd_manage(args: argparse.Namespace) -> int:
             )
         if result.returncode not in (0, FZF_NO_MATCH, FZF_CANCELLED):
             raise AppError(f"fzf failed (exit code {result.returncode})")
-        if args.save_view:
-            save_view(Session.load(session_dir).view)
+        session = Session.load(session_dir)
+        if session.save_view:
+            save_view(session.view)
     finally:
         shutil.rmtree(session_dir, ignore_errors=True)
     return 0
@@ -3774,7 +3794,8 @@ ITEM_ACTIONS = ("merge", "merge-ready", "approve", "draft", "close", "refresh")
 def manage_helper(argv: Sequence[str]) -> int:
     """
     `_manage DIR ACTION [ARG...]`, what the picker runs: show (write the
-    view and answer with the fzf actions that show it), view NAME, preview
+    view and answer with the fzf actions that show it), view NAME, save-view
+    (switch saving it on exit), preview
     KEY, open URL..., pick-author, filters, update quick|full, and the
     actions on repo#number keys (ITEM_ACTIONS).
     """
@@ -3790,10 +3811,14 @@ def manage_helper(argv: Sequence[str]) -> int:
         for url in rest:
             webbrowser.open(url)
         return 0
-    if action in ("show", "view"):
+    if action in ("show", "view", "save-view"):
         if action == "view":
             session.view = change_view(session.view, rest[0] if rest else "")
             session.message = ""
+        elif action == "save-view":
+            session.save_view = not session.save_view
+            will = "will" if session.save_view else "will not"
+            session.message = f"The view {will} be saved on exit"
         ctx = open_context(args, "offline")
         write_picker(session, args, ctx, active_keys(args))
         session.message = ""

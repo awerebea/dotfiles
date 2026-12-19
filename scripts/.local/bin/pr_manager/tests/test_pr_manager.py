@@ -1575,7 +1575,7 @@ class ManageTests(IsolatedTestCase):
             session = shlex.split(preview.removeprefix("--preview="))[3]
             for action in actions:
                 picker.results.append(run_main("_manage", session, *action))
-                if action[0] not in ("view", "show"):
+                if action[0] not in ("view", "show", "save-view"):
                     run_main("_manage", session, "show")
                 picker.headers.append(
                     (Path(session) / "header.txt").read_text(encoding="utf-8")
@@ -2020,6 +2020,29 @@ class ManageTests(IsolatedTestCase):
         _, _, _, picker = self.manage("-o", "age")
         header = next(a for a in picker.command if a.startswith("--header="))
         self.assertIn("sort=age ▼", header)
+
+    def test_saving_the_view_is_switched_during_the_session(self) -> None:
+        def saved_sort() -> str:
+            data = json.loads(pm.view_file_path().read_text(encoding="utf-8"))
+            return str(data["sort"])
+
+        self.manage("--save-view", "-o", "age")
+        # switched off: the view saved before stays
+        _, _, _, picker = self.manage(
+            "--save-view", actions=(("view", "sort"), ("save-view",), ("view", "sort"))
+        )
+        self.assertIn("save-view", picker.bind("alt-S"))
+        self.assertIn("alt-S save-view=on", picker.headers[0])
+        self.assertIn("alt-S save-view=off", picker.headers[1])
+        self.assertIn("will not be saved on exit", picker.headers[1])
+        self.assertIn("alt-S save-view=off", picker.headers[2])
+        self.assertEqual(saved_sort(), "age")
+        # switched on in a session that started without it
+        self.manage("-o", "author", actions=(("save-view",),))
+        self.assertEqual(saved_sort(), "author")
+        # and off and on again saves
+        self.manage("--save-view", "-o", "repo", actions=(("save-view",),) * 2)
+        self.assertEqual(saved_sort(), "repo")
 
     def test_saved_view_tolerates_bad_data(self) -> None:
         view = pm.View.from_dict({"sort": "nope", "state": "weird", "reverse": "yes"})
