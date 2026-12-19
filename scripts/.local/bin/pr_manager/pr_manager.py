@@ -148,7 +148,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -1991,6 +1991,48 @@ def search_is_cheaper(
     return calls < repositories
 
 
+def update_repositories(client: Client, cache: dict[str, Any], org: str) -> list[str]:
+    """
+    List the repositories of the organization and remove the deleted and
+    archived ones, with their pull requests, from the cache (not saved yet).
+
+    Returns:
+        The names of the active (not archived) repositories
+    """
+    print(f"{stamp()} Listing repositories of {org}")
+    try:
+        repos = list_org_repositories(
+            client, org, lambda n: terminal_status(f"{n} repositories so far")
+        )
+    finally:
+        end_progress()
+    active = [r["name"] for r in repos if not r["archived"]]
+    if not repos:
+        # More likely a token that lost its access than an empty organization
+        warn(f"GitHub lists no repositories in {org}; keeping the cached ones")
+        return active
+    known = {*cache["active"], *cache["repos"]}
+    cache["active"] = sorted(active)
+    new = [name for name in active if name not in known] if known else []
+    summary = (
+        f"{stamp()} Found {len(repos)} repositories in {org}: "
+        f"{len(active)} active, {len(repos) - len(active)} archived"
+    )
+    if new:
+        names = f" ({', '.join(new)})" if len(new) <= NEW_NAMES_SHOWN else ""
+        summary += f", {len(new)} new since the last check{names}"
+    print(summary)
+    pruned = [name for name in list(cache["repos"]) if name not in active]
+    for name in pruned:
+        del cache["repos"][name]
+    if pruned:
+        print(
+            f"{stamp()} Removed {len(pruned)} deleted or archived repositories from "
+            f"the cache"
+        )
+    return active
+
+
 def sync_cache(
     client: Client,
     cache: dict[str, Any],
@@ -2008,34 +2050,7 @@ def sync_cache(
     Returns:
         The failures, one text per repository that could not be scanned
     """
-    print(f"{stamp()} Listing repositories of {args.org}")
-    try:
-        repos = list_org_repositories(
-            client, args.org, lambda n: terminal_status(f"{n} repositories so far")
-        )
-    finally:
-        end_progress()
-    active = [r["name"] for r in repos if not r["archived"]]
-    cache["active"] = sorted(active)
-    known = set(cache["repos"])
-    new = [name for name in active if name not in known] if known else []
-    summary = (
-        f"{stamp()} Found {len(repos)} repositories in {args.org}: "
-        f"{len(active)} active, {len(repos) - len(active)} archived"
-    )
-    if new:
-        names = f" ({', '.join(new)})" if len(new) <= NEW_NAMES_SHOWN else ""
-        summary += f", {len(new)} new since the last sync{names}"
-    print(summary)
-    pruned = [name for name in list(cache["repos"]) if name not in active]
-    for name in pruned:
-        del cache["repos"][name]
-    if pruned:
-        print(
-            f"{stamp()} Removed {len(pruned)} deleted or archived repositories from "
-            f"the cache"
-        )
-
+    active = update_repositories(client, cache, args.org)
     scope = select_repositories(active, args)
     if new_only:
         scope = [
@@ -2239,6 +2254,13 @@ def update_cache(
         apply_search(ctx.cache, author, states, found)
         save_cache(ctx.cache_file, ctx.cache)
         print(f"{stamp()} Found {len(found)} pull requests of {author}")
+        # The search says nothing about repositories that are gone
+        try:
+            update_repositories(client, ctx.cache, args.org)
+        except AppError as exc:
+            warn(f"Deleted repositories were not removed from the cache: {exc}")
+        else:
+            save_cache(ctx.cache_file, ctx.cache)
         failures = []
     if failures:
         ctx.problem = f"{len(failures)} repositories could not be scanned"

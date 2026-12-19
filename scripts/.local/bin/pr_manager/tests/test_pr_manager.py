@@ -485,14 +485,14 @@ class SyncTests(IsolatedTestCase):
         _, out, _ = run_main("sync")
         self.assertIn(
             "Found 4 repositories in example-org: 3 active, 1 archived, "
-            "1 new since the last sync (fresh)",
+            "1 new since the last check (fresh)",
             out,
         )
         self.assertIn("Collected 3 of 3 active repositories", out)
         for n in range(6):
             self.client.repos[f"more{n}"] = [node(30 + n)]
         _, out, _ = run_main("sync")
-        self.assertIn("6 new since the last sync", out)
+        self.assertIn("6 new since the last check", out)
         self.assertNotIn("(more0", out)  # too many to name
 
     def test_filters_show_how_many_of_all_repositories_were_scanned(self) -> None:
@@ -2043,6 +2043,45 @@ class ManageTests(IsolatedTestCase):
         # and off and on again saves
         self.manage("--save-view", "-o", "repo", actions=(("save-view",),) * 2)
         self.assertEqual(saved_sort(), "repo")
+
+    def test_full_update_of_one_author_forgets_gone_repositories(self) -> None:
+        def cached() -> set[str]:
+            path = pm.cache_file_path("", "example-org")
+            return set(json.loads(path.read_text(encoding="utf-8"))["repos"])
+
+        self.client.repos["old"] = [node(8, "Bob's", author={"login": "bob"})]
+        self.client.repos["gone"] = [node(9, "Bob's", author={"login": "bob"})]
+        run_main("sync")
+        self.assertEqual(cached(), {"api", "web", "old", "gone"})
+        self.client.archived.add("old")
+        del self.client.repos["gone"]
+        run_main("list", "-u")  # only a full update cleans up
+        self.assertEqual(cached(), {"api", "web", "old", "gone"})
+        code, out, err = run_main("list", "-U")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Removed 2 deleted or archived repositories", out)
+        self.assertIn("Mine ready", out)
+        self.assertEqual(cached(), {"api", "web"})
+        # a repository is new only once, also without pull requests of mine
+        self.client.repos["fresh"] = []
+        self.assertIn("1 new since the last check", run_main("list", "-U")[1])
+        self.assertNotIn("new since", run_main("list", "-U")[1])
+
+    def test_failed_or_empty_listing_keeps_the_repositories(self) -> None:
+        path = pm.cache_file_path("", "example-org")
+        with mock.patch.object(
+            pm, "list_org_repositories", side_effect=pm.AppError("boom")
+        ):
+            code, out, err = run_main("list", "-U")
+        self.assertEqual(code, 0)
+        self.assertIn("were not removed from the cache: boom", out + err)
+        self.assertIn("Mine ready", out)
+        with mock.patch.object(pm, "list_org_repositories", return_value=[]):
+            code, out, err = run_main("list", "-U")
+        self.assertIn("keeping the cached ones", out + err)
+        cache = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(set(cache["repos"]), {"api", "web"})
+        self.assertEqual(cache["active"], ["api", "web"])
 
     def test_statistics_of_the_cache(self) -> None:
         _, _, _, picker = self.manage("-t", "nothing", actions=(("stats",),))
