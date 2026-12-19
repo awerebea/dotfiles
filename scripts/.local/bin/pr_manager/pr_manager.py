@@ -146,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.6.0"
+__version__ = "2.6.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -2580,6 +2580,13 @@ CLIPBOARDS = (
 )
 
 
+def paint_pair(name: str, value: str) -> str:
+    """A `name=value` of the picker header: the name dim (nothing when it is
+    empty) and the value in bold yellow."""
+    label = paint(f"{name}=", COLOR_DIM) if name else ""
+    return label + paint(value, COLOR_YELLOW_BOLD)
+
+
 @dataclass
 class View:
     """What the manage picker shows: filters, author and order."""
@@ -2628,8 +2635,8 @@ class View:
 
     def describe(self, login: str, unicode: bool) -> str:
         """
-        The view in one line, such as `author=me state=open sort=repo ^`:
-        the names dim, the values in bold yellow (when colored).
+        The view in one line, such as `author=me state=open sort=repo ^`,
+        without the regex filters (see filter_lines()).
         """
         if self.author == AUTHOR_ALL:
             who = "all"
@@ -2647,16 +2654,24 @@ class View:
                 ("mergeable", self.mergeable),
             ]
         parts.append(("sort", f"{self.sort} {SORT_ARROWS[unicode][self.reverse]}"))
-        parts += [
-            (label, f"/{getattr(self, name)}/")
-            for name, label in VIEW_FILTERS.items()
-            if getattr(self, name)
-        ]
-        return "  ".join(
-            (paint(f"{name}=", COLOR_DIM) if name else "")
-            + paint(value, COLOR_YELLOW_BOLD)
-            for name, value in parts
-        )
+        return "  ".join(paint_pair(name, value) for name, value in parts)
+
+    def filter_lines(self, width: int) -> list[str]:
+        """The regex filters that are set: the repository ones on a line and
+        the title ones on another, each split when wider than `width`."""
+        lines = []
+        for names in (("repo", "exclude_repo"), ("title", "exclude_title")):
+            pairs = [
+                (VIEW_FILTERS[name], f"/{getattr(self, name)}/")
+                for name in names
+                if getattr(self, name)
+            ]
+            painted = [paint_pair(label, value) for label, value in pairs]
+            if len("  ".join(f"{label}={value}" for label, value in pairs)) > width:
+                lines += painted
+            elif painted:
+                lines.append("  ".join(painted))
+        return lines
 
 
 def cycle(values: Sequence[str], current: str) -> str:
@@ -2871,8 +2886,8 @@ def render_picker(
 ) -> tuple[list[str], str]:
     """
     The picker lines (`repo#number<TAB>url<TAB>table row`; fzf shows the
-    third field) and the header: the view, a message, the key hints and the
-    table header.
+    third field) and the header: the view, its regex filters, a message, the
+    key hints and the table header.
     """
     login = str(ctx.cache.get("login") or "")
     hidden, _ = fixed_columns(
@@ -2886,6 +2901,7 @@ def render_picker(
     count = f"{len(rows)} pull request(s), {age}"
     header = [
         f"{view.describe(login, unicode)}  {paint(count, COLOR_DIM)}",
+        *view.filter_lines(width),
     ]
     if message:
         header.append(message)
@@ -3519,7 +3535,8 @@ def act_filters(session: Session, args: argparse.Namespace) -> None:
             wait_for_key()
             continue
         setattr(view, name, value)
-        session.message = f"{label}={value}" if value else f"{label} cleared"
+        # A filter that is set has its own line in the header
+        session.message = "" if value else f"{label} cleared"
 
 
 PREVIEW_QUERY = (

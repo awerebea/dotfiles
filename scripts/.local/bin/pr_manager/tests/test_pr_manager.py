@@ -1702,6 +1702,24 @@ class ManageTests(IsolatedTestCase):
             _, _, _, picker = self.manage(actions=(("pick-author",),))
         self.assertIn("author=carol", picker.headers[0])
 
+    def test_filters_have_their_own_header_lines(self) -> None:
+        _, _, _, picker = self.manage(
+            "-r", "a", "-e", "zzz", "-t", "Mine", "-T", "nope", actions=(("show",),)
+        )
+        lines = picker.headers[0].split("\n")
+        self.assertNotIn("/", lines[0].split("sort=")[1])
+        self.assertEqual(lines[1], "repo=/a/  exclude-repo=/zzz/")
+        self.assertEqual(lines[2], "title=/Mine/  exclude-title=/nope/")
+        self.assertTrue(lines[3].startswith("PR:"))
+        # no lines without filters, and one line each when they do not fit
+        self.assertEqual(pm.View().filter_lines(80), [])
+        view = pm.View(title="a" * 30, exclude_title="b" * 30)
+        self.assertEqual(len(view.filter_lines(100)), 1)
+        self.assertEqual(
+            view.filter_lines(60),
+            [f"title=/{'a' * 30}/", f"exclude-title=/{'b' * 30}/"],
+        )
+
     def test_filters(self) -> None:
         answers = [
             (0, ["title\ttitle  (none)"]),
