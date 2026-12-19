@@ -146,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.6.2"
+__version__ = "2.7.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -358,6 +358,7 @@ SETTINGS = (
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
     Setting("PR_MANAGER_DELAY", "delay", "int", DEFAULT_DELAY, "--delay"),
     Setting("PR_MANAGER_NO_INPUT", "no_input", "bool", False, "--no-input"),
+    Setting("PR_MANAGER_IGNORE_CASE", "ignore_case", "bool", False, "--ignore-case"),
     Setting("PR_MANAGER_SAVE_VIEW", "save_view", "bool", False, "--save-view"),
     Setting(
         "PR_MANAGER_ALLOW_MERGE_READY",
@@ -507,7 +508,9 @@ def parse_setting(setting: Setting, raw: str, origin: str) -> Any:
 
 def resolve_settings(args: argparse.Namespace, config: dict[str, str]) -> None:
     """Fill the settings left unset on the command line: environment variable,
-    then config file, then the built-in default."""
+    then config file, then the built-in default. `args.given` names those that
+    were set on the command line."""
+    args.given = {s.dest for s in SETTINGS if getattr(args, s.dest, None) is not None}
     for setting in SETTINGS:
         if not hasattr(args, setting.dest) or getattr(args, setting.dest) is not None:
             continue
@@ -1838,6 +1841,8 @@ def resume_command(args: argparse.Namespace, states: Sequence[str]) -> str:
             command += [flag, str(value)]
     if args.ignore_case:
         command.append("-i")
+    elif args.repo or args.exclude_repo:
+        command.append("--no-ignore-case")  # the setting may say otherwise
     return shlex.join(command)
 
 
@@ -2603,6 +2608,7 @@ class View:
     exclude_repo: str = ""
     title: str = ""
     exclude_title: str = ""
+    ignore_case: bool = False  # for the four regex filters
 
     @classmethod
     def from_dict(cls, data: Any) -> View:
@@ -2657,12 +2663,14 @@ class View:
         return "  ".join(paint_pair(name, value) for name, value in parts)
 
     def filter_lines(self, width: int) -> list[str]:
-        """The regex filters that are set: the repository ones on a line and
-        the title ones on another, each split when wider than `width`."""
+        """The regex filters that are set, as /regex/ or /regex/i (case
+        ignored): the repository ones on a line and the title ones on
+        another, each split when wider than `width`."""
         lines = []
+        end = "/i" if self.ignore_case else "/"
         for names in (("repo", "exclude_repo"), ("title", "exclude_title")):
             pairs = [
-                (VIEW_FILTERS[name], f"/{getattr(self, name)}/")
+                (VIEW_FILTERS[name], f"/{getattr(self, name)}{end}")
                 for name in names
                 if getattr(self, name)
             ]
@@ -2714,6 +2722,7 @@ def view_args(args: argparse.Namespace, view: View) -> argparse.Namespace:
     ns = argparse.Namespace(**vars(args))
     for name in VIEW_FILTERS:
         setattr(ns, name, getattr(view, name) or None)
+    ns.ignore_case = view.ignore_case
     ns.status = None if view.status == "any" else view.status
     ns.mergeable = None if view.mergeable == "any" else view.mergeable
     if view.ready:
@@ -2727,6 +2736,8 @@ def initial_view(args: argparse.Namespace, saved: View | None) -> View:
     """The view to start with: the saved one (or the default), changed by
     the options given on the command line."""
     view = saved or View()
+    if saved is None or "ignore_case" in args.given:
+        view.ignore_case = args.ignore_case
     if args.sort is not None:
         view.sort = args.sort
     if args.reverse is not None:
@@ -3496,8 +3507,9 @@ def act_pick_author(session: Session, ctx: Context) -> None:
     session.message = f"Showing the pull requests of {login}"
 
 
-def act_filters(session: Session, args: argparse.Namespace) -> None:
-    """Edit the regex filters of the view, one at a time, until Esc."""
+def act_filters(session: Session) -> None:
+    """Edit the regex filters of the view, one at a time, and whether they
+    ignore the case, until Esc."""
     while True:
         view = session.view
         width = max(len(label) for label in VIEW_FILTERS.values())
@@ -3505,18 +3517,27 @@ def act_filters(session: Session, args: argparse.Namespace) -> None:
             f"{name}\t{label:<{width}}  {getattr(view, name) or paint('(none)', COLOR_DIM)}"
             for name, label in VIEW_FILTERS.items()
         ]
+        case = "on" if view.ignore_case else "off"
+        lines.append(f"ignore_case\t{'ignore-case':<{width}}  {case}")
         code, output = run_fzf_prompt(
             [
                 "--delimiter=\t",
                 "--with-nth=2..",
                 "--prompt=Filter> ",
-                "--header=Enter: edit (extended regex, empty clears it); Esc: done",
+                (
+                    "--header=Enter: edit (extended regex, empty clears it) or switch "
+                    "ignore-case; Esc: done"
+                ),
             ],
             lines,
         )
         if code != 0 or not output[0]:
             return
         name = output[0].split("\t", 1)[0]
+        if name == "ignore_case":
+            view.ignore_case = not view.ignore_case
+            session.message = f"ignore-case {'on' if view.ignore_case else 'off'}"
+            continue
         label = VIEW_FILTERS[name]
         code, output = run_fzf_prompt(
             [
@@ -3531,7 +3552,7 @@ def act_filters(session: Session, args: argparse.Namespace) -> None:
             continue
         value = output[0]
         try:
-            compile_pattern(value, args.ignore_case, f"--{label}")
+            compile_pattern(value, view.ignore_case, f"--{label}")
         except AppError as exc:
             print(exc)
             wait_for_key()
@@ -3733,7 +3754,7 @@ def manage_helper(argv: Sequence[str]) -> int:
         if action == "pick-author":
             act_pick_author(session, open_context(args, "offline"))
         elif action == "filters":
-            act_filters(session, args)
+            act_filters(session)
         else:
             ctx = open_context(args, "offline", live=True)
             if action == "update" and rest and rest[0] in ("quick", "full"):
@@ -4012,12 +4033,13 @@ def add_scope_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="RANGE",
         help="Repositories to use: N (the first N), N:M (N+1 to M) or :M",
     )
-    group.add_argument(
-        "-i",
-        "--ignore-case",
-        dest="ignore_case",
-        action="store_true",
-        help="Match -r, -e, -t and -T case-insensitively",
+    add_toggle(
+        group,
+        ("-i", "--ignore-case"),
+        "ignore_case",
+        "Match -r, -e, -t and -T case-insensitively (env: PR_MANAGER_IGNORE_CASE, "
+        "default: false)",
+        "--no-ignore-case",
     )
 
 
@@ -4145,7 +4167,7 @@ def build_parser(
             "  %(prog)s config   # settings and where each one comes from\n\n"
             "Settings are taken from the command line, then from environment variables "
             "(PR_MANAGER_COLOR, _CONFIG, _ORG, _CACHE_FILE, _WORKERS, _DELAY, "
-            "_NO_INPUT, _SAVE_VIEW, _ALLOW_MERGE_READY, _KEY_<ACTION>), "
+            "_NO_INPUT, _IGNORE_CASE, _SAVE_VIEW, _ALLOW_MERGE_READY, _KEY_<ACTION>), "
             "then from the config file (KEY=VALUE lines using the same names), then "
             f"built-in defaults. The token is read from -K/--token-file, "
             f"{GITHUB_TOKEN_FILE_ENV} "

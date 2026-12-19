@@ -1469,7 +1469,7 @@ class RateLimitedScanTests(IsolatedTestCase):
         self.assertNotIn("Failed", err)
         self.assertEqual(err.count("Slow down"), 1)
         self.assertIn("Stopped after 3 of 8 repositories", err)
-        command = "pr-manager sync -s all -N -w 1 -r '^r'"
+        command = "pr-manager sync -s all -N -w 1 -r '^r' --no-ignore-case"
         self.assertIn(command, err)
         self.client.calls.clear()
         code, _, err = run_main(*shlex.split(command)[1:])
@@ -1719,6 +1719,34 @@ class ManageTests(IsolatedTestCase):
             view.filter_lines(60),
             [f"title=/{'a' * 30}/", f"exclude-title=/{'b' * 30}/"],
         )
+
+    def test_ignore_case_option_and_setting(self) -> None:
+        def titles(*argv: str) -> bool:
+            return "Mine ready" in run_main("list", "-t", "mine r", *argv)[1]
+
+        self.assertFalse(titles())
+        self.assertTrue(titles("-i"))
+        os.environ["PR_MANAGER_IGNORE_CASE"] = "true"
+        self.assertTrue(titles())
+        self.assertFalse(titles("--no-ignore-case"))
+
+    def test_ignore_case_in_the_view(self) -> None:
+        toggle = [(0, ["ignore_case\tignore-case    off"]), (130, [""])]
+        with mock.patch.object(pm, "run_fzf_prompt", side_effect=toggle):
+            _, _, _, picker = self.manage(
+                "-t", "mine r", "--save-view", actions=(("filters",),)
+            )
+        self.assertEqual(picker.input, "")
+        self.assertIn("title=/mine r/i", picker.headers[0])
+        self.assertEqual(picker.keys(picker.rows[0]), ["api#1"])
+
+        def header(*argv: str) -> str:
+            command = self.manage("--save-view", *argv)[3].command
+            return next(a for a in command if a.startswith("--header="))
+
+        # it is saved with the view; the command line wins
+        self.assertIn("title=/mine r/i", header())
+        self.assertNotIn("/mine r/i", header("--no-ignore-case"))
 
     def test_filters(self) -> None:
         answers = [
