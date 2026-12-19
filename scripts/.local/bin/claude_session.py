@@ -50,7 +50,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -173,6 +173,11 @@ STATUS_RANK = {"open": 0, "": 1, "hidden": 2}
 # cannot show the triangles (see unicode_ok)
 SORT_MARKS = ("\u25bc", "\u25b2")  # down and up triangles (▼ ▲)
 SORT_MARKS_ASCII = ("v", "^")
+# The rule under the picker's table header, and its ASCII form
+RULE = "\u2500"  # box drawing horizontal line (─)
+RULE_ASCII = "-"
+# Columns fzf takes for its pointer and marker
+FZF_GUTTER = 3
 PICKER_TITLES = {
     "resume": "Resume Claude Session",
     "manage": "Manage Claude Sessions",
@@ -205,6 +210,7 @@ COLOR_RED = "\033[31m"
 COLOR_RED_BOLD = "\033[1;31m"
 COLOR_GREEN_BOLD = "\033[1;32m"
 COLOR_YELLOW_BOLD = "\033[1;33m"
+COLOR_BLUE_BOLD = "\033[1;34m"
 COLOR_GREEN = "\033[32m"
 COLOR_YELLOW = "\033[33m"
 COLOR_MAGENTA = "\033[35m"
@@ -1133,13 +1139,13 @@ def colors_on() -> bool:
 
 
 def unicode_ok(stream: TextIO) -> bool:
-    """Whether `stream` can show SORT_MARKS: both its encoding and the
+    """Whether `stream` can show SORT_MARKS and RULE: both its encoding and the
     locale's character set, which tells what the terminal is set up for
     (Python's UTF-8 mode makes the stream UTF-8 even in the C locale)."""
     encodings = (getattr(stream, "encoding", None), locale.nl_langinfo(locale.CODESET))
     try:
         for encoding in encodings:
-            "".join(SORT_MARKS).encode(encoding or "ascii")
+            "".join((*SORT_MARKS, RULE)).encode(encoding or "ascii")
     except (UnicodeEncodeError, LookupError):
         return False
     return True
@@ -1221,7 +1227,7 @@ def fzf_colors(spec: str = "") -> list[str]:
     """fzf's own colors follow --color too (it honors NO_COLOR itself)."""
     if COLOR.mode == "never":
         return ["--no-color"]
-    return [f"--color={spec}"] if spec else []
+    return [f"--color={spec}"] if spec and colors_on() else []
 
 
 def plural(count: int, unit: str) -> str:
@@ -1410,6 +1416,43 @@ def picker_keys(config: dict[str, str]) -> dict[str, str]:
     return keys
 
 
+def hint_line(title: str, hints: Sequence[tuple[str, str]]) -> str:
+    """Key hints of the picker header: 'Title: key label  key label'."""
+    text = "  ".join(
+        f"{paint(key, COLOR_YELLOW_BOLD)} {paint(text, COLOR_DIM)}"
+        for key, text in hints
+    )
+    return f"{paint(f'{title}:', COLOR_BLUE_BOLD)} {text}"
+
+
+def picker_header(
+    view: View, mode: PickerMode, columns: str, width: int, unicode: bool
+) -> str:
+    """What the picker shows, its keys, and the column names over a rule as
+    wide as the table (`width`), cut to the terminal."""
+    with contextlib.suppress(OSError, ValueError):
+        terminal = os.get_terminal_size(sys.stderr.fileno()).columns
+        if terminal > FZF_GUTTER:
+            width = min(width, terminal - FZF_GUTTER)
+    keys = [(mode.keys[action], action) for action in mode.actions()]
+    if mode.multi:
+        keys.append(("ctrl-t", "toggle+down"))
+    keys.append(("ctrl-y", "accept"))
+    title = paint(PICKER_TITLES[mode.purpose], COLOR_BOLD)
+    # Words only: the ASCII sort mark "v" stays as it is
+    columns = re.sub(r"\w{2,}", lambda word: word[0].upper(), columns)
+    return "\n".join(
+        [
+            f"{title} ({paint(view.describe(), COLOR_CYAN)})",
+            hint_line("Keys", keys),
+            hint_line("View", [(mode.keys[action], action) for action in VIEW_ACTIONS]),
+            "",
+            paint(columns, COLOR_BOLD),
+            paint((RULE if unicode else RULE_ASCII) * width, COLOR_RED),
+        ]
+    )
+
+
 def run_fzf(
     sessions: dict[str, dict[str, str]], query: str, view: View, mode: PickerMode
 ) -> tuple[str, str, list[str]]:
@@ -1425,18 +1468,19 @@ def run_fzf(
         raise AppError("fzf not found")
     keys, purpose, multi = mode.keys, mode.purpose, mode.multi
     # fzf draws on the terminal stderr is attached to
-    columns, rows = session_rows(
-        sessions, view, first=mode.first, unicode=unicode_ok(sys.stderr)
-    )
+    unicode = unicode_ok(sys.stderr)
+    columns, rows = session_rows(sessions, view, first=mode.first, unicode=unicode)
+    # Cells are padded, so every row is as wide as the table
+    table = "  ".join(rows[0][1]) if rows else ""
+    width = max(len(columns), len(ANSI_ESCAPE.sub("", table)))
     actions = mode.actions()
-    hints = ", ".join(f"{keys[action]}:{action}" for action in actions)
-    hints += ", ctrl-t:toggle+down, ctrl-y:accept" if multi else ", ctrl-y:accept"
-    view_hints = ", ".join(f"{keys[action]}:{action}" for action in VIEW_ACTIONS)
     accept = "accept" if purpose == "remove" else "clear-multi+accept"
     printed = (*(a for a in actions if a not in ("remove", "purge")), *VIEW_ACTIONS)
     command = [
         fzf,
-        *fzf_colors(),
+        # Header text without a color of its own in the terminal's default
+        # color, not in the header color of the fzf theme
+        *fzf_colors("header:-1"),
         "--ansi",
         "--border=top",
         "--cycle",
@@ -1454,9 +1498,7 @@ def run_fzf(
         f"--expect={keys['remove']},{keys['purge']}",
         f"--bind=enter:{accept},ctrl-y:{accept}",
         *(f"--bind={keys[a]}:clear-multi+print({a})+accept" for a in printed),
-        f"--header={paint(PICKER_TITLES[purpose], COLOR_BOLD)} "
-        f"({paint(view.describe(), COLOR_CYAN)}): {hints}\n"
-        f"View: {view_hints}\n{paint(columns, COLOR_BOLD)}",
+        f"--header={picker_header(view, mode, columns, width, unicode)}",
         f"--query={query}",
     ]
     if multi:
