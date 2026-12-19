@@ -2044,6 +2044,57 @@ class ManageTests(IsolatedTestCase):
         self.manage("--save-view", "-o", "repo", actions=(("save-view",),) * 2)
         self.assertEqual(saved_sort(), "repo")
 
+    def test_statistics_of_the_cache(self) -> None:
+        _, _, _, picker = self.manage("-t", "nothing", actions=(("stats",),))
+        self.assertIn("stats", picker.bind("alt-i"))
+        self.assertIn("alt-i stats", picker.headers[0])
+        self.assertEqual(self.waits, 1)
+        code, out, _ = picker.results[0]
+        self.assertEqual(code, 0)
+        for label, value in (
+            ("Known", "2"),
+            ("With open pull requests", "2"),
+            ("Total", "4"),
+            ("Open", "4"),
+            ("Merged", "-"),  # never scanned
+            ("Ready to merge (approved)", "2"),
+            ("Waiting for review", "1"),
+            ("Draft", "1"),
+            ("Conflicting", "0"),
+        ):
+            self.assertRegex(out, rf"(?m)^  {re.escape(label)} +{value}( |$)")
+        self.assertRegex(out, r"Last update of anything +\d{4}-\d\d-\d\d .* ago\)")
+        self.assertIn("scanned in 0 of 2 repositories", out)
+
+    def test_open_groups_count_each_pull_request_once(self) -> None:
+        cases = {
+            (True, "conflicting", "approved"): "Draft",
+            (False, "conflicting", "approved"): "Conflicting",
+            (False, "mergeable", "changes_requested"): "Changes requested",
+            (False, "unknown", "review_required"): "Waiting for review",
+            (False, "unknown", "approved"): "Other (mergeability unknown)",
+            (False, "mergeable", "approved"): "Ready to merge (approved)",
+            (False, "mergeable", ""): "No review required",
+        }
+        for (draft, mergeable, status), group in cases.items():
+            pr = {"draft": draft, "mergeable": mergeable, "status": status}
+            self.assertEqual(pm.open_group(pr), group)
+        self.assertEqual(set(cases.values()), set(pm.OPEN_GROUPS))
+
+    def test_format_duration(self) -> None:
+        day = 86400
+        for seconds, text in (
+            (0, "0 sec"),
+            (3776, "1 hr 2 min 56 sec"),
+            (7200, "2 hrs"),
+            (day + 7200, "1 day 2 hrs"),
+            (33 * day, "1 mo 3 days"),
+            (364 * day, "11 mo 30 days"),
+            (457 * day, "1 yr 3 mo"),
+        ):
+            self.assertEqual(pm.format_duration(seconds), text)
+        self.assertEqual(pm.format_moment(""), "never")
+
     def test_saved_view_tolerates_bad_data(self) -> None:
         view = pm.View.from_dict({"sort": "nope", "state": "weird", "reverse": "yes"})
         self.assertEqual((view.sort, view.state, view.reverse), ("repo", "open", False))

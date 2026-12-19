@@ -44,6 +44,7 @@ import threading
 import time
 import tty
 import webbrowser
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -147,7 +148,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -401,6 +402,7 @@ KEY_ACTIONS = (
     KeyAction("merge_ready", "alt-M", "merge ready shown", "list"),
     KeyAction("quick", "alt-u", "quick update", "list"),
     KeyAction("full", "alt-U", "full update", "list"),
+    KeyAction("stats", "alt-i", "stats", "list"),
     KeyAction("save_view", "alt-S", "save view on exit", "list"),
     KeyAction("sort", "alt-s", "sort", "view"),
     KeyAction("reverse", "alt-r", "reverse", "view"),
@@ -1623,6 +1625,49 @@ def format_age(created_at: str) -> str:
         if seconds < limit:
             return f"{int(seconds // size)}{unit}"
     return f"{int(seconds // 2592000)}mo"
+
+
+def format_duration(seconds: float) -> str:
+    """
+    A readable duration such as `1 hr 2 min 56 sec`, `1 day 2 hrs`,
+    `1 mo 3 days` or `1 yr 3 mo`: the larger the first unit, the fewer
+    details. A year has 365 days and a month a twelfth of that.
+    """
+    total = int(seconds)
+    days = total // 86400
+    years, rest = divmod(days, 365)
+    months = rest * 12 // 365
+    if years:
+        parts = [(years, "yr"), (months, "mo")]
+    elif months:
+        parts = [(months, "mo"), (rest - months * 365 // 12, "day")]
+    elif days:
+        parts = [(days, "day"), (total % 86400 // 3600, "hr")]
+    else:
+        parts = [
+            (total // 3600, "hr"),
+            (total % 3600 // 60, "min"),
+            (total % 60, "sec"),
+        ]
+    plural = ("yr", "day", "hr")
+    texts = [
+        f"{count} {unit}{'s' if count > 1 and unit in plural else ''}"
+        for count, unit in parts
+        if count
+    ]
+    return " ".join(texts) or "0 sec"
+
+
+def format_moment(moment: str) -> str:
+    """A cached UTC time as the local date and time and how long ago it was."""
+    try:
+        utc = datetime.strptime(moment, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc  # noqa: UP017
+        )
+    except ValueError:
+        return "never"
+    local = utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    return f"{local} ({format_duration(age_seconds(moment))} ago)"
 
 
 def sort_rows(rows: list[Row], field: str, reverse: bool) -> list[Row]:
@@ -3133,6 +3178,7 @@ def fzf_command(
         "full": f"{fzf_action('execute', f'{helper} update full')}+{show}",
         "pick_author": f"{fzf_action('execute', f'{helper} pick-author')}+{show}",
         "filters": f"{fzf_action('execute', f'{helper} filters')}+{show}",
+        "stats": fzf_action("execute", f"{helper} stats"),
     }
     for name in ("sort", "reverse", "state", "status", "mergeable", "ready", "author"):
         actions[name] = f"transform:{helper} view {name}"
@@ -3533,6 +3579,85 @@ def act_update(
     return not ctx.problem
 
 
+# What an open pull request waits for -> its color, in the order shown
+OPEN_GROUPS = {
+    "Ready to merge (approved)": COLOR_GREEN,
+    "Waiting for review": COLOR_YELLOW,
+    "Changes requested": COLOR_RED,
+    "Conflicting": COLOR_RED,
+    "Draft": COLOR_DIM,
+    "No review required": COLOR_BLUE,
+    "Other (mergeability unknown)": COLOR_DIM,
+}
+
+
+def open_group(pr: dict[str, Any]) -> str:
+    """The one group of OPEN_GROUPS an open pull request counts in: what
+    blocks it first, so that the groups add up to all open ones."""
+    if pr["draft"]:
+        return "Draft"
+    if pr["mergeable"] == "conflicting":
+        return "Conflicting"
+    if pr["status"] == "changes_requested":
+        return "Changes requested"
+    if pr["status"] == "review_required":
+        return "Waiting for review"
+    if pr["mergeable"] != "mergeable":
+        return "Other (mergeability unknown)"
+    return "Ready to merge (approved)" if pr["status"] else "No review required"
+
+
+def render_stats(cache: dict[str, Any]) -> list[str]:
+    """The statistics of the whole cache, whatever the view shows: when it was
+    updated, the repositories, and the pull requests by state and, for the
+    open ones, by what they wait for."""
+    repos = cache["repos"]
+    known = len({*cache["active"], *repos})
+    prs = [pr for entry in repos.values() for pr in entry["prs"]]
+    states = Counter(pr["state"] for pr in prs)
+    groups = Counter(open_group(pr) for pr in prs if pr["state"] == "open")
+    with_open = sum(
+        any(pr["state"] == "open" for pr in e["prs"]) for e in repos.values()
+    )
+    everyone = cache["coverage"].get("*", {})
+    updated = cache.get("updated_at") or ""
+    width = max(map(len, OPEN_GROUPS)) + 2
+
+    def line(label: str, value: object, color: str = "", note: str = "") -> str:
+        number = f"{value:>6}"
+        text = f"  {label:<{width}}{paint(number, color) if color else number}"
+        return f"{text}  {paint(note, COLOR_DIM)}" if note else text
+
+    lines = [
+        paint(f"Cache statistics of {cache['org']}", COLOR_BLUE_BOLD)
+        + paint("  (everything cached, not only the view)", COLOR_DIM),
+        "",
+        f"  {'Last update of anything':<{width}}{format_moment(updated)}",
+        *(
+            f"  {f'Last full {state} search':<{width}}{format_moment(everyone[state])}"
+            for state in ("open", "merged", "closed")
+            if everyone.get(state)
+        ),
+        "",
+        paint("Repositories", COLOR_BOLD),
+        line("Known", known),
+        line("With open pull requests", with_open),
+        "",
+        paint("Pull requests", COLOR_BOLD),
+        line("Total", len(prs)),
+    ]
+    labels = {"open": "Open", "merged": "Merged", "closed": "Closed (not merged)"}
+    for state, label in labels.items():
+        scanned = sum(state in entry["states"] for entry in repos.values())
+        note = f"scanned in {scanned} of {known} repositories"
+        # Without a scan the number says nothing about GitHub
+        value = states[state] if scanned or states[state] else "-"
+        lines.append(line(label, value, STATE_COLORS[state], note))
+    lines += ["", paint("Open pull requests", COLOR_BOLD)]
+    lines += [line(name, groups[name], color) for name, color in OPEN_GROUPS.items()]
+    return lines
+
+
 def run_fzf_prompt(options: list[str], lines: Sequence[str]) -> tuple[int, list[str]]:
     """Run a small fzf picker on the terminal; returns its exit code and
     output lines (the query first, with --print-query)."""
@@ -3796,7 +3921,7 @@ def manage_helper(argv: Sequence[str]) -> int:
     `_manage DIR ACTION [ARG...]`, what the picker runs: show (write the
     view and answer with the fzf actions that show it), view NAME, save-view
     (switch saving it on exit), preview
-    KEY, open URL..., pick-author, filters, update quick|full, and the
+    KEY, open URL..., pick-author, filters, stats, update quick|full, and the
     actions on repo#number keys (ITEM_ACTIONS).
     """
     if len(argv) < 2:
@@ -3835,6 +3960,10 @@ def manage_helper(argv: Sequence[str]) -> int:
             act_pick_author(session, open_context(args, "offline"))
         elif action == "filters":
             act_filters(session)
+        elif action == "stats":
+            print("\n".join(render_stats(open_context(args, "offline").cache)))
+            print()
+            quiet = False
         else:
             ctx = open_context(args, "offline", live=True)
             if action == "update" and rest and rest[0] in ("quick", "full"):
