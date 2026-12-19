@@ -146,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -3004,11 +3004,13 @@ def write_picker(
         ns, states = view_args(args, session.view), session.view.states()
         gap, command = coverage_gap(ns, ctx.cache, author, states)
         if gap:
-            how = f"Scan the rest with: {command}"
+            # What to do is on a line of its own, so that it is not cut off
+            notice = [f"{gap}. Scan the rest with:", f"  {command}"]
             if author is not None:
-                how = f"Find them all with {keys.get('full', 'list -U')} (full update)"
-            gap = paint(f"{gap}. {how}", COLOR_YELLOW)
-            message = f"{message}\n{gap}" if message else gap
+                key = keys.get("full", "list -U")
+                notice = [f"{gap}.", f"  Find them all with {key} (full update)"]
+            painted = [paint(line, COLOR_YELLOW) for line in notice]
+            message = "\n".join([message, *painted] if message else painted)
     lines, header = render_picker(
         rows, session.view, ctx, keys, picker_width(), session.unicode, message
     )

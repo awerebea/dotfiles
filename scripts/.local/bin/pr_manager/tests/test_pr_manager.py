@@ -1850,7 +1850,8 @@ class ManageTests(IsolatedTestCase):
         )
         header = next(a for a in picker.command if a.startswith("--header="))
         self.assertIn("1 of 2 repositories were scanned", header)
-        self.assertIn("pr-manager sync -s closed,merged -N", header)
+        # the command has a line of its own
+        self.assertIn("\n  pr-manager sync -s closed,merged -N -w 4\n", header)
         self.assertNotIn("incomplete", picker.headers[0])  # state=open
 
     def test_preview_is_read_once(self) -> None:
