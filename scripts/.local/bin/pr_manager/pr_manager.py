@@ -146,7 +146,7 @@ import requests  # noqa: E402
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -2373,29 +2373,36 @@ class View:
         return ["open"] if self.ready else parse_states([self.state])
 
     def describe(self, login: str, unicode: bool) -> str:
-        """The view in one line, such as `author=me state=open sort=repo ^`."""
+        """
+        The view in one line, such as `author=me state=open sort=repo ^`:
+        the names dim, the values in bold yellow (when colored).
+        """
         if self.author == AUTHOR_ALL:
             who = "all"
         elif self.author == AUTHOR_ME:
             who = f"me ({login})" if login else "me"
         else:
             who = self.author
-        parts = [f"author={who}"]
+        parts = [("author", who)]
         if self.ready:
-            parts.append("ready (open, approved, mergeable, not draft)")
+            parts.append(("", "ready (open, approved, mergeable, not draft)"))
         else:
             parts += [
-                f"state={self.state}",
-                f"status={self.status}",
-                f"mergeable={self.mergeable}",
+                ("state", self.state),
+                ("status", self.status),
+                ("mergeable", self.mergeable),
             ]
-        parts.append(f"sort={self.sort} {SORT_ARROWS[unicode][self.reverse]}")
+        parts.append(("sort", f"{self.sort} {SORT_ARROWS[unicode][self.reverse]}"))
         parts += [
-            f"{label}=/{getattr(self, name)}/"
+            (label, f"/{getattr(self, name)}/")
             for name, label in VIEW_FILTERS.items()
             if getattr(self, name)
         ]
-        return "  ".join(parts)
+        return "  ".join(
+            (paint(f"{name}=", COLOR_DIM) if name else "")
+            + paint(value, COLOR_YELLOW_BOLD)
+            for name, value in parts
+        )
 
 
 def cycle(values: Sequence[str], current: str) -> str:
@@ -2543,17 +2550,22 @@ def active_keys(args: argparse.Namespace) -> dict[str, str]:
 
 
 def hint_lines(keys: dict[str, str]) -> list[str]:
-    """The key hints of the header, one line per group of actions."""
+    """The key hints of the header, one line per group of actions: the
+    group in bold blue, the keys in bold yellow and their labels dim."""
     lines = []
     for group, title in HINT_GROUPS.items():
         hints = [
-            f"{paint(keys[a.name], COLOR_GREEN_BOLD)} {a.label}"
+            (keys[a.name], a.label)
             for a in KEY_ACTIONS
             if a.group == group and a.name in keys
         ]
         if group == "list":
-            hints.insert(0, f"{paint('tab', COLOR_GREEN_BOLD)} select")
-        lines.append(f"{paint(f'{title}:', COLOR_BOLD)} {'  '.join(hints)}")
+            hints.insert(0, ("tab", "select"))
+        text = "  ".join(
+            f"{paint(key, COLOR_YELLOW_BOLD)} {paint(label, COLOR_DIM)}"
+            for key, label in hints
+        )
+        lines.append(f"{paint(f'{title}:', COLOR_BLUE_BOLD)} {text}")
     return lines
 
 
@@ -2619,10 +2631,7 @@ def render_picker(
     age = f"cache updated {format_age(updated)} ago" if updated else "cache empty"
     count = f"{len(rows)} pull request(s), {age}"
     header = [
-        (
-            f"{paint(view.describe(login, unicode), COLOR_YELLOW_BOLD)}  "
-            f"{paint(count, COLOR_DIM)}"
-        ),
+        f"{view.describe(login, unicode)}  {paint(count, COLOR_DIM)}",
     ]
     if message:
         header.append(message)
@@ -2632,13 +2641,15 @@ def render_picker(
         table = render_table(
             rows, hidden, width, view.sort, view.reverse, unicode, url=False
         )
-        header += table[:2]
+        # A blank line above the table header; the rule under it is red
+        rule = paint(ANSI_RE.sub("", table[1]), COLOR_RED)
+        header += ["", table[0], rule]
         lines = [
             f"{row_key(row)}\t{row.pr['url']}\t{line}"
             for row, line in zip(rows, table[2:], strict=True)
         ]
     else:
-        header.append(paint("No pull requests match the view", COLOR_DIM))
+        header += ["", paint("No pull requests match the view", COLOR_DIM)]
     return lines, "\n".join(header)
 
 
@@ -2835,6 +2846,9 @@ def fzf_command(
         "--with-nth=3..",
         "--id-nth=1",
         "--prompt=PR> ",
+        # Header text without a color of its own in the terminal's default
+        # color, not in the header color of the fzf theme
+        "--color=header:-1",
         f"--header={header}",
         f"--preview={helper} preview {{1}}",
         "--preview-window=right,50%,hidden,wrap",

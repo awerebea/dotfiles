@@ -1454,6 +1454,24 @@ class ManageTests(IsolatedTestCase):
         _, _, _, picker = self.manage("--allow-merge-ready")
         self.assertIn("select-all+execute(", picker.bind("alt-M"))
 
+    def test_header_colors_and_the_line_above_the_table(self) -> None:
+        with mock.patch.object(pm, "stream_colored", return_value=True):
+            _, _, _, picker = self.manage()
+        header = next(a for a in picker.command if a.startswith("--header="))
+        dim, value, reset = pm.COLOR_DIM, pm.COLOR_YELLOW_BOLD, pm.COLOR_RESET
+        # view: names dim, values bold yellow
+        self.assertIn(f"{dim}state={reset}{value}open{reset}", header)
+        # hints: group bold blue, keys bold yellow, labels dim
+        self.assertIn(f"{pm.COLOR_BLUE_BOLD}PR:{reset}", header)
+        self.assertIn(f"{value}alt-m{reset} {dim}merge{reset}", header)
+        # a blank line, then the table header and a red rule under it
+        lines = header.split("\n")
+        table = next(i for i, line in enumerate(lines) if "REPO" in line)
+        self.assertEqual(lines[table - 1], "")
+        self.assertTrue(lines[table + 1].startswith(pm.COLOR_RED + "\u2500"))
+        # uncolored header text in the terminal's color, not fzf's
+        self.assertIn("--color=header:-1", picker.command)
+
     def test_the_session_directory_is_removed(self) -> None:
         _, _, _, picker = self.manage()
         preview = next(a for a in picker.command if a.startswith("--preview="))
