@@ -1,0 +1,28 @@
+# Dependencies and tool settings of pr_manager.py. It is run directly or through
+# a link, not installed as a package.
+[project]
+name = "pr-manager"
+description = "List, browse and merge pull requests of a GitHub organization"
+readme = "README.md"
+requires-python = ">=3.10"
+# Keep in sync with REQUIRED_PACKAGES in pr_manager.py (a test compares them)
+dependencies = ["requests >= 2.32"]
+dynamic = ["version"]
+
+[dependency-groups]
+dev = ["types-requests"]  # for mypy
+
+[tool.setuptools]
+py-modules = ["pr_manager"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pr_manager.__version__" }
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+python_executable = ".venv/bin/python"
+
+[tool.ruff.lint]
+# The root logger is enough for a single script
+extend-ignore = ["LOG015"]

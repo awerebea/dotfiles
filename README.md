@@ -6,7 +6,9 @@ so `stow <package>` from the repository root symlinks it into place.
 
 ## Scripts
 
-Most scripts in `scripts/.local/bin/` stand alone. The three that maintain the
+Most scripts in `scripts/.local/bin/` stand alone. One with dependencies or
+several files of its own has a directory there, and a symlink beside it puts it
+on `$PATH`. The three that maintain the
 photo archive share a package, `scripts/.local/bin/photo_archive/`, and reach
 `$PATH` through symlinks beside it:
 
@@ -1125,3 +1127,12 @@ python3 -m unittest discover -s tests -v   # from the repository root
 The tests use a fake `fzf` that records its input and answers with a chosen
 entry. They also check that the `fd` and built-in backends list the same
 directories, and that the function works in bash and zsh.
+
+### [pr-manager](scripts/.local/bin/pr_manager/README.md)
+
+List, browse (in fzf) and merge pull requests across the repositories of a GitHub
+organization, from a local cache. It lives in `scripts/.local/bin/pr_manager/`
+with its tests, `pyproject.toml` and [documentation](scripts/.local/bin/pr_manager/README.md);
+`scripts/.local/bin/pr-manager` is a symlink to it, so `stow scripts` installs the
+command; only its `.venv` has to be created (see there). Its tests are not part of
+`tests/`: they need the `.venv` of the script.

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Pull request manager for a GitHub organization (-O/--org or PR_MANAGER_ORG;
-default: example-org).
+Pull request manager for a GitHub organization (-O/--org or PR_MANAGER_ORG).
 
 Finds, lists and merges pull requests across all repositories of the
 organization, using a local JSON cache so that listing does not need to ask
@@ -52,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-# External dependencies (keep in sync with requirements.txt)
+# External dependencies (keep in sync with pyproject.toml)
 REQUIRED_PACKAGES = ("requests >= 2.32",)
 # Guards against re-exec loops when handing over to the script's own venv
 _BOOTSTRAP_ENV = "PR_MANAGER_BOOTSTRAPPED"
@@ -83,7 +82,7 @@ def _ensure_dependencies() -> None:
     one-time install into a temporary directory that is removed on exit.
     """
     try:
-        import requests  # noqa: F401, PLC0415
+        import requests  # noqa: F401
 
         return
     except ImportError:
@@ -95,12 +94,12 @@ def _ensure_dependencies() -> None:
         os.environ[_BOOTSTRAP_ENV] = "1"
         os.execv(str(venv_python), [str(venv_python), sys.argv[0], *sys.argv[1:]])
 
-    requirements = script.parent / "requirements.txt"
+    install = f"pip install {shlex.join(REQUIRED_PACKAGES)}"
     if os.environ.get(_NO_INSTALL_ENV):
         print(
             "Error: required Python packages are missing "
             f"({', '.join(REQUIRED_PACKAGES)}) and {_NO_INSTALL_ENV} is set. "
-            f"Install them with: pip install -r {requirements}",
+            f"Install them with: {install}",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -132,7 +131,7 @@ def _ensure_dependencies() -> None:
         print(result.stderr.strip(), file=sys.stderr)
         print(
             "Error: could not install the required packages. Install them "
-            f"manually: pip install -r {requirements}",
+            f"manually: {install}",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -144,11 +143,11 @@ def _ensure_dependencies() -> None:
 
 _ensure_dependencies()
 
-import requests  # noqa: E402
+import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "2.12.0"
+__version__ = "3.0.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -162,8 +161,6 @@ ENV_CONFIG = "PR_MANAGER_CONFIG"
 # includes the more severe ones. -v is the same as --log-level info.
 LOG_LEVELS = ("error", "warning", "info", "debug")
 
-# The organization used unless -O/--org or PR_MANAGER_ORG names another
-DEFAULT_ORGANIZATION = "example-org"
 GITHUB_API = "https://api.github.com"
 GITHUB_TOKEN_ENV = "GITHUB_PAT"
 GITHUB_TOKEN_FILE_ENV = f"FILE__{GITHUB_TOKEN_ENV}"
@@ -197,7 +194,7 @@ SEARCH_LIMIT = 1000
 # Small pages: GitHub times out on large ones (mergeable is computed per pull
 # request), answering 502
 SEARCH_PAGE = 25
-SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
+SEARCH_EPOCH = datetime(2008, 1, 1, tzinfo=timezone.utc)
 # An incremental update looks back this much further than the last one: GitHub's
 # search index lags behind, and the clocks may differ
 INCREMENTAL_OVERLAP = timedelta(hours=1)
@@ -364,7 +361,7 @@ SETTINGS = (
         LOG_LEVELS,
     ),
     Setting("PR_MANAGER_UPDATE", "update", "choice", "lazy", "--update", UPDATE_MODES),
-    Setting("PR_MANAGER_ORG", "org", "str", DEFAULT_ORGANIZATION, "--org"),
+    Setting("PR_MANAGER_ORG", "org", "str", "", "--org"),
     Setting("PR_MANAGER_CACHE_FILE", "cache_file", "str", "", "--cache-file"),
     Setting("PR_MANAGER_WORKERS", "workers", "int", DEFAULT_WORKERS, "--workers"),
     Setting("PR_MANAGER_DELAY", "delay", "int", DEFAULT_DELAY, "--delay"),
@@ -632,14 +629,16 @@ def show_config(
                 f"  {action.setting:<{width}}  {key or '(off)':<10}  "
                 f"{paint(source, COLOR_BLUE)}  {paint(action.label, COLOR_DIM)}"
             )
-    cache = cache_file_path(
-        values.get("cache_file", ""), values.get("org", DEFAULT_ORGANIZATION)
-    )
+    org, cache_file = values.get("org", ""), values.get("cache_file", "")
+    where = "none without an organization (-O/--org or PR_MANAGER_ORG)"
+    if org or cache_file:
+        cache = cache_file_path(cache_file, org)
+        where = f"{cache} ({'found' if cache.exists() else 'not found'})"
     print(f"\n{paint('Runtime', COLOR_BOLD)}")
     runtime = [
         ("python", f"{sys.version.split()[0]} ({sys.executable})"),
         ("token", token_source(args, config, lines, config_file.name)),
-        ("cache", f"{cache} ({'found' if cache.exists() else 'not found'})"),
+        ("cache", where),
     ]
     width = max(len(name) for name, _ in runtime)
     for name, value in runtime:
@@ -759,7 +758,7 @@ def parse_since(value: str) -> str:
         AppError: If it is neither, or in the future
     """
     text = value.strip().lower()
-    now = datetime.now(timezone.utc)  # noqa: UP017
+    now = datetime.now(timezone.utc)
     moment: datetime | None = None
     period = re.fullmatch(r"(\d{1,4})(d|w|mo|y)", text)
     if period:
@@ -1154,7 +1153,7 @@ def list_org_repositories(
         )
         if on_page:
             on_page(len(repos))
-        if len(batch) < 100:  # noqa: PLR2004
+        if len(batch) < 100:
             break
         page += 1
     return repos
@@ -1336,9 +1335,9 @@ def search_all(
         if count <= SEARCH_LIMIT:
             found.extend(items)
             return
-        start, end = window or (SEARCH_EPOCH, datetime.now(timezone.utc))  # noqa: UP017
+        start, end = window or (SEARCH_EPOCH, datetime.now(timezone.utc))
         seconds = (end - start).total_seconds()
-        if seconds < 2:  # noqa: PLR2004
+        if seconds < 2:
             warn(
                 f"{count} pull requests were created within one second; some are "
                 "missing"
@@ -1397,7 +1396,7 @@ def cache_file_path(value: str, org: str) -> Path:
 
 def now_iso() -> str:
     """The current UTC time as an ISO 8601 string."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: UP017
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def empty_cache(org: str) -> dict[str, Any]:
@@ -1706,11 +1705,11 @@ def age_seconds(created_at: str) -> float:
     """Seconds since the PR was created (0 when unknown)."""
     try:
         created = datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc  # noqa: UP017
+            tzinfo=timezone.utc
         )
     except ValueError:
         return 0.0
-    return max((datetime.now(timezone.utc) - created).total_seconds(), 0.0)  # noqa: UP017
+    return max((datetime.now(timezone.utc) - created).total_seconds(), 0.0)
 
 
 def format_age(created_at: str) -> str:
@@ -1764,7 +1763,7 @@ def format_moment(moment: str) -> str:
     """A cached UTC time as the local date and time and how long ago it was."""
     try:
         utc = datetime.strptime(moment, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc  # noqa: UP017
+            tzinfo=timezone.utc
         )
     except ValueError:
         return "never"
@@ -1978,7 +1977,7 @@ def resume_command(args: argparse.Namespace, states: Sequence[str]) -> str:
     command = [PROG_NAME, "sync", "-s", "all" if every else ",".join(states), "-N"]
     workers = min(args.workers, RESUME_WORKERS)
     command += ["-w", str(workers)]
-    if args.org != DEFAULT_ORGANIZATION:
+    if "org" in args.given:  # otherwise the setting has it
         command += ["-O", args.org]
     for flag, value in (
         ("-r", args.repo),
@@ -4493,9 +4492,7 @@ def common_options() -> HelpParser:
         "--org",
         dest="org",
         metavar="ORG",
-        help=(
-            f"GitHub organization (env: PR_MANAGER_ORG, default: {DEFAULT_ORGANIZATION})"
-        ),
+        help=("GitHub organization (env: PR_MANAGER_ORG); needed, there is no default"),
     )
     common.add_argument(
         "-D",
@@ -4687,7 +4684,7 @@ def build_parser(
         ),
         **command_kwargs(
             "List, browse and merge pull requests across the repositories of a GitHub "
-            f"organization (-O/--org or PR_MANAGER_ORG; default: {DEFAULT_ORGANIZATION})."
+            "organization (-O/--org or PR_MANAGER_ORG)."
         ),
     )
     add_version(parser)
@@ -5002,6 +4999,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.log_level = "info"
         configure_logging(args.log_level)
         log_settings(args, config_file)
+        if not args.org:
+            leaf.error("no organization given; use -O/--org or set PR_MANAGER_ORG")
         if args.workers < 1:
             leaf.error("--workers must be at least 1")
         return COMMANDS[args.command](args)

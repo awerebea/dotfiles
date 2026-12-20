@@ -2,7 +2,9 @@
 Tests for pr_manager.py: argument handling, settings, filters, the cache and
 the commands, against a fake GitHub client (no network).
 
-Run: cd tools && .venv/bin/python -I -m unittest discover -s tests
+Run from the directory of the script, with a Python that has `requests`:
+
+    .venv/bin/python -m unittest discover -s tests -v
 """
 
 from __future__ import annotations
@@ -25,7 +27,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parent.parent / "pr_manager.py"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "pr_manager.py"
+
+# Without it the script would start itself again in its .venv, and the test run too
+if importlib.util.find_spec("requests") is None:
+    raise unittest.SkipTest(
+        f"needs requests; run the tests with {ROOT}/.venv/bin/python"
+    )
 
 
 def load_module() -> Any:
@@ -215,6 +224,7 @@ class IsolatedTestCase(unittest.TestCase):
             XDG_CONFIG_HOME=str(self.tmp / "config"),
             XDG_CACHE_HOME=str(self.tmp / "cache"),
             GITHUB_PAT="token-for-tests",
+            PR_MANAGER_ORG="example-org",
         )
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
@@ -239,6 +249,24 @@ class IsolatedTestCase(unittest.TestCase):
 
 
 class CommandLineTests(IsolatedTestCase):
+    def test_pyproject_lists_the_same_dependencies(self) -> None:
+        # No tomllib before Python 3.11; the list is on one line
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        found = re.search(r"^dependencies = (\[.*\])$", text, re.MULTILINE)
+        assert found is not None
+        self.assertEqual(tuple(json.loads(found[1])), pm.REQUIRED_PACKAGES)
+
+    def test_an_organization_is_needed(self) -> None:
+        del os.environ["PR_MANAGER_ORG"]
+        code, _, err = run_main("list")
+        self.assertEqual(code, 2)
+        self.assertIn("use -O/--org or set PR_MANAGER_ORG", err)
+        code, out, _ = run_main("config")
+        self.assertEqual(code, 0)
+        self.assertIn("none without an organization", out)
+        # given as an option, it is part of the suggested commands
+        self.assertIn("-w 4 -O acme", run_main("manage", "-O", "acme", "-x")[1])
+
     def test_version_command_ignores_the_rest(self) -> None:
         code, out, _ = run_main("version", "--bogus")
         self.assertEqual((code, out), (0, f"pr-manager {pm.__version__}\n"))
