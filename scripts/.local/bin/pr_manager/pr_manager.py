@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -1926,9 +1926,27 @@ def truncate_visible(text: str, width: int) -> str:
     return "".join(out)
 
 
+STATUS_HINT = [""]  # shown at the end of every status line
+
+
+@contextlib.contextmanager
+def status_hint(text: str, hint: str) -> Iterator[None]:
+    """Show `text` on the status line until there is progress to show, and
+    `hint` at its end as long as the block runs; nothing of it remains."""
+    STATUS_HINT[0] = hint
+    try:
+        terminal_status(text)
+        yield
+    finally:
+        STATUS_HINT[0] = ""
+        end_progress()
+
+
 def terminal_status(text: str) -> None:
     """Replace the status line on stderr with `text` (terminals only)."""
     if sys.stderr.isatty():
+        if STATUS_HINT[0]:
+            text += paint(f"  ({STATUS_HINT[0]})", COLOR_DIM, stderr=True)
         width = shutil.get_terminal_size((80, 24)).columns - 1
         line = truncate_visible(text, width)
         print(f"\r\033[K{line}", end="", file=sys.stderr, flush=True)
@@ -2418,6 +2436,7 @@ def update_cache(
         rows = select_pull_requests(ctx.cache, args, states, author, volatile=False)
         refresh_pull_requests(client, ctx, args, rows, states)
         return
+    end_progress()  # the messages below get lines of their own
     if mode == "lazy":
         print(f"{stamp()} Nothing cached for {who} yet; collecting")
         mode = "full"
@@ -3542,10 +3561,11 @@ def cmd_manage(args: argparse.Namespace) -> int:
         if collecting:
             collect_everything(args, ctx)
             mode = "offline"  # nothing newer to ask for
-        elif mode != "offline" and sys.stdout.isatty():
-            hint = "Updating the starting view; Ctrl-C stops it to change the view"
-            print(paint(hint, COLOR_DIM))
-        prepare_rows(view_args(args, view), ctx, view.states(), mode)
+        if mode == "offline":
+            prepare_rows(view_args(args, view), ctx, view.states(), mode)
+        else:
+            with status_hint("Updating the view", "Ctrl-C: stop and change the view"):
+                prepare_rows(view_args(args, view), ctx, view.states(), mode)
     except KeyboardInterrupt as exc:
         # A second Ctrl-C while the first one was still stopping the update
         again = isinstance(exc.__context__, KeyboardInterrupt)

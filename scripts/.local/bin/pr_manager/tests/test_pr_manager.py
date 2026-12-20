@@ -1238,6 +1238,19 @@ class ProgressTests(IsolatedTestCase):
         )
         self.assertEqual(pm.truncate_visible("plain", 99), "plain")
 
+    def test_hint_of_the_status_line_does_not_remain(self) -> None:
+        err = TtyStringIO()
+        with contextlib.redirect_stderr(err):
+            with pm.status_hint("Working", "Ctrl-C: stop"):
+                pm.terminal_progress(1, 2, "x")
+            during = err.getvalue()
+            pm.terminal_progress(2, 2, "x")
+        self.assertIn("Working  (Ctrl-C: stop)", during)
+        self.assertIn("1/2 x  (Ctrl-C: stop)", during)
+        self.assertTrue(during.endswith("\r\033[K"))  # cleared
+        self.assertNotIn("\n", during)
+        self.assertNotIn("Ctrl-C", err.getvalue()[len(during) :])
+
     def test_nothing_is_drawn_when_stderr_is_not_a_terminal(self) -> None:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
