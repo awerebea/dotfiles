@@ -903,6 +903,17 @@ options can come before or after the command.
 `CLAUDE_CONFIG_DIR` moves everything under `~/.claude`, as it does for Claude
 Code itself.
 
+#### Tests
+
+```sh
+# From the repository root, ~20 s
+python3 -m unittest discover -s tests -p test_claude_session.py -v
+```
+
+The tests run the script against a scratch `HOME` with fake `fzf`, `claude` and
+`tmux`, so they never touch the real sessions. The picker and the prompts run in
+a pseudo-terminal, where the fake `fzf` gives scripted answers.
+
 ### [backup_snapshot.py](scripts/.local/bin/backup_snapshot.py)
 
 Differential snapshot backups with rsync and hard links. Every snapshot is a
