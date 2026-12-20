@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.1.0"
+__version__ = "3.1.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -2456,9 +2456,12 @@ def update_cache(
                 "use -U to look in every repository"
             )
             return
+        # A new pull request may match the title where no cached one does
+        titled = args.title or args.exclude_title
+        note = " (title filters do not apply)" if titled else ""
         print(
             f"{stamp()} Rescanning {len(names)} repositories with pull "
-            f"requests of {who}"
+            f"requests of {who}{note}"
         )
         failures = scan_repositories(
             client, ctx.cache, ctx.cache_file, args, names, states

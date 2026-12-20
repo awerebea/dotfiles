@@ -2167,6 +2167,15 @@ class ManageTests(IsolatedTestCase):
         header = next(a for a in picker.command if a.startswith("--header="))
         self.assertIn("sort=age ▼", header)
 
+    def test_quick_update_says_that_title_filters_do_not_apply(self) -> None:
+        note = "requests of me (title filters do not apply)"
+        for option in ("-t", "-T"):
+            _, out, _ = run_main("list", "-u", option, "nothing")
+            self.assertIn(f"Rescanning 1 repositories with pull {note}", out)
+        self.assertNotIn("title filters", run_main("list", "-u")[1])
+        _, _, _, picker = self.manage("-t", "ready", actions=(("update", "quick"),))
+        self.assertIn(note, picker.results[0][1])
+
     def test_esc_and_q_close_the_preview_first(self) -> None:
         _, _, _, picker = self.manage()
         for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
