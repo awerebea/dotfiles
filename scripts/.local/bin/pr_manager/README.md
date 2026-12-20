@@ -69,7 +69,8 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | `alt-a` | Cycle the author: you (the owner of the token), everyone, the last login picked |
 | `alt-A` | Pick the author among the cached ones, or type a login |
 | `alt-t` | Edit the regex filters (repo, exclude-repo, title, exclude-title) and switch `ignore-case` for them; the header shows `/regex/i` when it is on |
-| `esc` | Quit |
+| `esc` | Close the preview when it is open, otherwise quit |
+| `q` | Close the preview when it is open, otherwise type a `q` in the search |
 
 With `-I/--no-input` merging and approving do not ask (the key press is the confirmation). Every key can be changed with `PR_MANAGER_KEY_<ACTION>` in the environment or the config file (`OPEN`, `PREVIEW`, `COPY`, `MERGE`, `APPROVE`, `DRAFT`, `CLOSE`, `REFRESH`, `SELECT_ALL`, `REFRESH_SHOWN`, `MERGE_READY`, `QUICK`, `FULL`, `STATS`, `SAVE_VIEW`, `SORT`, `REVERSE`, `STATE`, `STATUS`, `MERGEABLE`, `READY`, `AUTHOR`, `PICK_AUTHOR`, `FILTERS`); an empty value turns the action off, two actions on one key are an error, and `config` lists them. For example `PR_MANAGER_KEY_OPEN=ctrl-o` and `PR_MANAGER_KEY_PREVIEW=enter` swap opening and previewing. `--save-view` (`PR_MANAGER_SAVE_VIEW=true`) starts from the view of the last run and saves it on exit in `${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json`; options given on the command line still change it. The view is written only on exit, so switching it off with `alt-S` before quitting keeps the view saved earlier.
 

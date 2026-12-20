@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.0.2"
+__version__ = "3.1.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -3441,6 +3441,12 @@ def fzf_command(
         copy = f"printf '%s\\n' {{+2}} | {shlex.join(clipboard)}"
         actions["copy"] = fzf_action("execute-silent", copy)
     binds += [f"{key}:{actions[name]}" for name, key in keys.items() if name in actions]
+    if "preview" in keys:
+        # Close the preview first; fzf sets the variable only while it is open
+        for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
+            if key not in keys.values():
+                choice = f"[ -n \"$FZF_PREVIEW_LINES\" ] && echo hide-preview || echo '{otherwise}'"
+                binds.append(f"{key}:transform:{choice}")
     return [
         fzf,
         "--ansi",

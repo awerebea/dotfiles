@@ -2167,6 +2167,20 @@ class ManageTests(IsolatedTestCase):
         header = next(a for a in picker.command if a.startswith("--header="))
         self.assertIn("sort=age ▼", header)
 
+    def test_esc_and_q_close_the_preview_first(self) -> None:
+        _, _, _, picker = self.manage()
+        for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
+            command = picker.bind(key).removeprefix("transform:")
+            for lines, action in (("20", "hide-preview"), ("", otherwise)):
+                env = {**os.environ, "FZF_PREVIEW_LINES": lines}
+                out = subprocess.check_output(["sh", "-c", command], env=env, text=True)
+                self.assertEqual(out.strip(), action)
+        # a key used for something else keeps its action
+        os.environ["PR_MANAGER_KEY_STATS"] = "q"
+        self.assertIn(" stats", self.manage()[3].bind("q"))
+        os.environ["PR_MANAGER_KEY_PREVIEW"] = ""
+        self.assertEqual(self.manage()[3].bind("esc"), "")
+
     def test_sort_arrow_of_the_view_is_green(self) -> None:
         with mock.patch.object(pm.COLOR, "stdout", True):
             line = pm.View(sort="age").describe("me", False)
