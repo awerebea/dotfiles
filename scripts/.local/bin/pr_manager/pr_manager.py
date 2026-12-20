@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.0.1"
+__version__ = "3.0.2"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -2954,8 +2954,9 @@ class View:
                 ("status", self.status),
                 ("mergeable", self.mergeable),
             ]
-        parts.append(("sort", f"{self.sort} {SORT_ARROWS[unicode][self.reverse]}"))
-        return "  ".join(paint_pair(name, value) for name, value in parts)
+        parts.append(("sort", self.sort))
+        arrow = paint(SORT_ARROWS[unicode][self.reverse], COLOR_GREEN_BOLD)
+        return f"{'  '.join(paint_pair(name, value) for name, value in parts)} {arrow}"
 
     def filter_lines(self, width: int) -> list[str]:
         """The regex filters that are set, as /regex/ or /regex/i (case

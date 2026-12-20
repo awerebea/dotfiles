@@ -2167,6 +2167,12 @@ class ManageTests(IsolatedTestCase):
         header = next(a for a in picker.command if a.startswith("--header="))
         self.assertIn("sort=age ▼", header)
 
+    def test_sort_arrow_of_the_view_is_green(self) -> None:
+        with mock.patch.object(pm.COLOR, "stdout", True):
+            line = pm.View(sort="age").describe("me", False)
+        self.assertTrue(line.endswith("\033[1;33mage\033[0m \033[1;32m^\033[0m"), line)
+        self.assertTrue(pm.View().describe("me", False).endswith("sort=repo ^"))
+
     def test_saving_the_view_is_switched_during_the_session(self) -> None:
         def saved_sort() -> str:
             data = json.loads(pm.view_file_path().read_text(encoding="utf-8"))
