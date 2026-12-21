@@ -1692,6 +1692,11 @@ class Picker:
     def keys(self, rows: list[str]) -> list[str]:
         return [row.split("\t", 1)[0] for row in rows]
 
+    def session(self) -> str:
+        """The session directory, from the command fzf runs on resize."""
+        helper = self.bind("resize").removeprefix("transform:")
+        return shlex.split(helper)[3]
+
 
 class ManageTests(IsolatedTestCase):
     def setUp(self) -> None:
@@ -1717,8 +1722,7 @@ class ManageTests(IsolatedTestCase):
 
         def fake_fzf(command: list[str], **kwargs: Any) -> Any:
             picker.command, picker.input = command, kwargs.get("input") or ""
-            preview = next(a for a in command if a.startswith("--preview="))
-            session = shlex.split(preview.removeprefix("--preview="))[3]
+            session = picker.session()
             for action in actions:
                 picker.results.append(run_main("_manage", session, *action))
                 if action[0] not in ("view", "show", "save-view"):
@@ -1790,8 +1794,7 @@ class ManageTests(IsolatedTestCase):
 
     def test_the_session_directory_is_removed(self) -> None:
         _, _, _, picker = self.manage()
-        preview = next(a for a in picker.command if a.startswith("--preview="))
-        self.assertFalse(Path(shlex.split(preview[10:])[3]).exists())
+        self.assertFalse(Path(picker.session()).exists())
 
     def test_view_keys_change_the_rows_and_the_header(self) -> None:
         _, _, _, picker = self.manage(
@@ -2189,6 +2192,71 @@ class ManageTests(IsolatedTestCase):
         self.assertIn(" stats", self.manage()[3].bind("q"))
         os.environ["PR_MANAGER_KEY_PREVIEW"] = ""
         self.assertEqual(self.manage()[3].bind("esc"), "")
+
+    def test_preview_modes(self) -> None:
+        _, _, _, picker = self.manage()
+        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
+        self.assertTrue(any(a.startswith("--preview=") for a in picker.command))
+        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertIn("alt-e print & quit", header)
+        for mode in (("--preview-mode", "fullscreen"), ()):
+            if not mode:
+                os.environ["PR_MANAGER_PREVIEW_MODE"] = "fullscreen"
+            _, _, _, picker = self.manage(*mode)
+            bind = picker.bind("ctrl-o")
+            self.assertRegex(
+                bind, r"^execute\(.* screen \{1\}\)\+transform\(.* after-screen\)$"
+            )
+            self.assertFalse(any(a.startswith("--preview") for a in picker.command))
+            # esc and q act as usual: there is no preview window to close
+            self.assertEqual((picker.bind("esc"), picker.bind("q")), ("", ""))
+        os.environ["PR_MANAGER_PREVIEW_MODE"] = "side"
+        code, _, err, _ = self.manage()
+        self.assertEqual(code, 1)
+        self.assertIn("PR_MANAGER_PREVIEW_MODE", err)
+
+    def test_print_key_prints_the_preview_in_place_of_fzf(self) -> None:
+        _, _, _, picker = self.manage(
+            actions=(
+                ("print-action", "api#1"),
+                ("print-action", ""),
+                ("print", "api#1"),
+            )
+        )
+        self.assertRegex(picker.bind("alt-e"), r"^transform:.* print-action \{1\}$")
+        action = picker.results[0][1].strip()
+        self.assertRegex(action, r"^become\(.* _manage \S+ print 'api#1'\)$")
+        self.assertEqual(picker.results[1][1].strip(), "")  # no pull request
+        printed = picker.results[2][1]
+        self.assertIn("#1 Mine ready", printed)
+        self.assertNotIn("\033[", printed)  # stdout is not a terminal
+        os.environ["PR_MANAGER_KEY_PRINT"] = ""
+        self.assertEqual(self.manage()[3].bind("alt-e"), "")
+
+    def test_fullscreen_preview_can_ask_to_print(self) -> None:
+        for pressed, prints in (("\x1be", True), ("q", False), ("\x1b[A", False)):
+            with mock.patch.object(pm, "read_key_sequence", return_value=pressed):
+                _, _, _, picker = self.manage(
+                    "--preview-mode",
+                    "fullscreen",
+                    actions=(("screen", "api#1"), ("after-screen",), ("after-screen",)),
+                )
+            screen, after, again = (r[1] for r in picker.results)
+            self.assertIn("#1 Mine ready", screen)
+            self.assertIn("Any key: back to the list; alt-e: print it and quit", screen)
+            self.assertEqual("become(" in after, prints, pressed)
+            self.assertEqual(again.strip(), "")  # asked for once
+
+    def test_key_sequences(self) -> None:
+        for key, sequence in (
+            ("ctrl-o", "\x0f"),
+            ("alt-e", "\x1be"),
+            ("alt-E", "\x1bE"),
+            ("esc", "\x1b"),
+            ("q", "q"),
+            ("f1", ""),
+        ):
+            self.assertEqual(pm.key_sequence(key), sequence, key)
 
     def test_sort_arrow_of_the_view_is_green(self) -> None:
         with mock.patch.object(pm.COLOR, "stdout", True):

@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.1.1"
+__version__ = "3.2.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -189,6 +189,10 @@ SAVE_EVERY = 25
 CACHE_SCHEMA = 1
 # How much of the cache a list or merge run refreshes first (see --update)
 UPDATE_MODES = ("offline", "lazy", "quick", "full")
+# Where the preview key of manage shows a pull request: in fzf's preview
+# window beside the list, following the cursor, or on the whole terminal
+# until a key; the first one is the default
+PREVIEW_MODES = ("window", "fullscreen")
 # GitHub search returns at most this many results per query
 SEARCH_LIMIT = 1000
 # Small pages: GitHub times out on large ones (mergeable is computed per pull
@@ -369,6 +373,14 @@ SETTINGS = (
     Setting("PR_MANAGER_IGNORE_CASE", "ignore_case", "bool", False, "--ignore-case"),
     Setting("PR_MANAGER_SAVE_VIEW", "save_view", "bool", False, "--save-view"),
     Setting(
+        "PR_MANAGER_PREVIEW_MODE",
+        "preview_mode",
+        "choice",
+        PREVIEW_MODES[0],
+        "--preview-mode",
+        PREVIEW_MODES,
+    ),
+    Setting(
         "PR_MANAGER_ALLOW_MERGE_READY",
         "allow_merge_ready",
         "bool",
@@ -397,6 +409,7 @@ class KeyAction:
 KEY_ACTIONS = (
     KeyAction("open", "enter", "open", "pr"),
     KeyAction("preview", "ctrl-o", "preview", "pr"),
+    KeyAction("print", "alt-e", "print & quit", "pr"),
     KeyAction("copy", "ctrl-y", "copy URL", "pr"),
     KeyAction("merge", "alt-m", "merge", "pr"),
     KeyAction("approve", "alt-p", "approve", "pr"),
@@ -2644,11 +2657,11 @@ ANSWER_HINT = "[y]es / [N]o / [a]ll / [q]uit or Esc"
 ESCAPE_DRAIN = 0.05  # seconds to wait for the rest of an escape sequence
 
 
-def read_key() -> str:
+def read_key_sequence() -> str:
     """
     Read one key press from the terminal without waiting for Enter (stdin
-    when it is a terminal, otherwise /dev/tty). An escape sequence, such as
-    an arrow key, counts as Escape.
+    when it is a terminal, otherwise /dev/tty): one character, or a whole
+    escape sequence, such as "\x1be" for alt-e or "\x1b[A" for an arrow.
 
     Raises:
         OSError: If there is no terminal to read from
@@ -2662,11 +2675,38 @@ def read_key() -> str:
         saved = termios.tcgetattr(fd)
         stack.callback(termios.tcsetattr, fd, termios.TCSADRAIN, saved)
         tty.setcbreak(fd)
-        key = os.read(fd, 1).decode(errors="replace")
-        if key == "\x1b":
+        data = os.read(fd, 1)
+        if data == b"\x1b":
             while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
-                os.read(fd, 16)
-        return key
+                data += os.read(fd, 16)
+        return data.decode(errors="replace")
+
+
+def read_key() -> str:
+    """
+    Read one key press from the terminal without waiting for Enter. An
+    escape sequence, such as an arrow key, counts as Escape.
+
+    Raises:
+        OSError: If there is no terminal to read from
+    """
+    return read_key_sequence()[:1]
+
+
+def key_sequence(key: str) -> str:
+    """What the terminal sends for an fzf key name such as ctrl-o, alt-e,
+    esc or q; "" for the keys that are not told apart here (function keys,
+    arrows)."""
+    names = {"esc": "\x1b", "space": " ", "tab": "\t", "enter": "\r"}
+    if key in names:
+        return names[key]
+    match = re.fullmatch(r"ctrl-([a-z])", key)
+    if match:
+        return chr(ord(match.group(1)) & 0x1F)
+    match = re.fullmatch(r"alt-(.)", key)
+    if match:
+        return f"\x1b{match.group(1)}"
+    return key if len(key) == 1 else ""
 
 
 def ask(
@@ -3264,6 +3304,12 @@ class Session:
     def header_file(self) -> Path:
         return self.path / "header.txt"
 
+    @property
+    def print_request_file(self) -> Path:
+        """Written when the print key was pressed on the fullscreen preview:
+        the pull request to print once fzf is back."""
+        return self.path / "print-request"
+
     def preview_file(self, key: str) -> Path:
         return self.path / "preview" / key.replace("/", "_")
 
@@ -3393,18 +3439,31 @@ def clipboard_command() -> list[str] | None:
     return None
 
 
+def helper_command(session: Session) -> str:
+    """The command fzf runs for the picker: `_manage DIR` of this program,
+    quoted for sh; the action and its arguments follow."""
+    script = Path(__file__).resolve()
+    return " ".join(
+        shlex.quote(part)
+        for part in (sys.executable, str(script), "_manage", str(session.path))
+    )
+
+
 def fzf_command(
     fzf: str,
     session: Session,
     keys: dict[str, str],
     header: str,
+    preview_mode: str = PREVIEW_MODES[0],
 ) -> list[str]:
-    """The fzf command line of the picker."""
-    script = Path(__file__).resolve()
-    helper = " ".join(
-        shlex.quote(part)
-        for part in (sys.executable, str(script), "_manage", str(session.path))
-    )
+    """
+    The fzf command line of the picker. The preview key shows the preview
+    in fzf's preview window (window), which follows the cursor, or on the
+    whole terminal until a key (fullscreen; the print key pressed there
+    asks the list to print it). The print key ends fzf with the preview of
+    the current pull request printed in its place.
+    """
+    helper = helper_command(session)
     show = f"transform:{helper} show"
     binds = ["ctrl-t:toggle+down", f"resize:{show}"]
 
@@ -3414,8 +3473,14 @@ def fzf_command(
         command = f"{helper} {action} {{+1}}"
         return f"{fzf_action('execute', command)}+clear-multi+{show}"
 
+    if preview_mode == "fullscreen":
+        screen = fzf_action("execute", f"{helper} screen {{1}}")
+        preview = f"{screen}+{fzf_action('transform', f'{helper} after-screen')}"
+    else:
+        preview = "toggle-preview"
     actions: dict[str, str] = {
-        "preview": "toggle-preview",
+        "preview": preview,
+        "print": f"transform:{helper} print-action {{1}}",
         "select_all": "toggle-all",
         "merge": item("merge"),
         "approve": item("approve"),
@@ -3444,7 +3509,13 @@ def fzf_command(
         copy = f"printf '%s\\n' {{+2}} | {shlex.join(clipboard)}"
         actions["copy"] = fzf_action("execute-silent", copy)
     binds += [f"{key}:{actions[name]}" for name, key in keys.items() if name in actions]
-    if "preview" in keys:
+    window = []
+    if preview_mode != "fullscreen":
+        window = [
+            f"--preview={helper} preview {{1}}",
+            "--preview-window=right,50%,hidden,wrap",
+        ]
+    if "preview" in keys and window:
         # Close the preview first; fzf sets the variable only while it is open
         for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
             if key not in keys.values():
@@ -3466,8 +3537,7 @@ def fzf_command(
         # color, not in the header color of the fzf theme
         "--color=header:-1",
         f"--header={header}",
-        f"--preview={helper} preview {{1}}",
-        "--preview-window=right,50%,hidden,wrap",
+        *window,
         *(f"--bind={bind}" for bind in binds),
     ]
 
@@ -3614,7 +3684,9 @@ def cmd_manage(args: argparse.Namespace) -> int:
         lines = write_picker(session, args, ctx, keys)
         session.message = ""
         session.save()
-        command = fzf_command(fzf, session, keys, session.header_file.read_text())
+        command = fzf_command(
+            fzf, session, keys, session.header_file.read_text(), args.preview_mode
+        )
         with interrupts_left_to_children():
             result = subprocess.run(
                 command,
@@ -4203,13 +4275,12 @@ def render_preview(node: dict[str, Any]) -> list[str]:
     return lines
 
 
-def act_preview(session: Session, args: argparse.Namespace, key: str) -> None:
-    """Print the preview of one pull request, read from GitHub once per
-    session (until an action changes the pull request)."""
+def preview_text(session: Session, args: argparse.Namespace, key: str) -> str:
+    """The preview of one pull request, read from GitHub once per session
+    (until an action changes the pull request)."""
     cached = session.preview_file(key)
     if cached.is_file():
-        print(cached.read_text(encoding="utf-8"), end="")
-        return
+        return cached.read_text(encoding="utf-8")
     repo, _, number = key.rpartition("#")
     try:
         token = get_github_token(args.token, args.token_file, args.config_values)
@@ -4222,12 +4293,51 @@ def act_preview(session: Session, args: argparse.Namespace, key: str) -> None:
         if not node:
             raise AppError(f"{key} was not found")
     except (AppError, ValueError) as exc:
-        print(f"No preview: {exc}")
-        return
+        return f"No preview: {exc}\n"
     text = "".join(f"{line}\n" for line in render_preview(node))
     cached.parent.mkdir(exist_ok=True)
     cached.write_text(text, encoding="utf-8")
+    return text
+
+
+def act_print(session: Session, args: argparse.Namespace, key: str) -> None:
+    """Print the preview of one pull request in fzf's place (the print key),
+    colored only when standard output takes colors."""
+    text = preview_text(session, args, key)
+    if not stream_colored(sys.stdout, args.color):
+        text = ANSI_RE.sub("", text)
     print(text, end="")
+
+
+def act_screen(session: Session, args: argparse.Namespace, key: str) -> None:
+    """The preview on the whole terminal (--preview-mode fullscreen) until a
+    key; the print key asks the list to end with it printed (after-screen)."""
+    session.print_request_file.unlink(missing_ok=True)
+    if not key:
+        return
+    print(preview_text(session, args, key), end="")
+    print_key = active_keys(args).get("print", "")
+    hint = "Any key: back to the list"
+    if print_key:
+        hint += f"; {print_key}: print it and quit"
+    print(f"\n{paint(hint, COLOR_DIM)} ", end="", flush=True)
+    try:
+        pressed = read_key_sequence()
+    except (OSError, termios.error, KeyboardInterrupt):
+        return
+    finally:
+        print()
+    if print_key and pressed == key_sequence(print_key):
+        session.print_request_file.write_text(key, encoding="utf-8")
+
+
+def print_action(session: Session, key: str) -> str:
+    """The fzf action that ends fzf, printing the preview of `key` in its
+    place; nothing without a pull request under the cursor."""
+    if not key:
+        return ""
+    command = f"{helper_command(session)} print {shlex.quote(key)}"
+    return fzf_action("become", command)
 
 
 def reload_actions(session: Session) -> str:
@@ -4246,8 +4356,8 @@ def manage_helper(argv: Sequence[str]) -> int:
     """
     `_manage DIR ACTION [ARG...]`, what the picker runs: show (write the
     view and answer with the fzf actions that show it), view NAME, save-view
-    (switch saving it on exit), preview
-    KEY, open URL..., pick-author, filters, stats, update quick|full, and the
+    (switch saving it on exit), preview KEY, print KEY (in fzf's place),
+    print-action KEY, screen KEY, after-screen, open URL..., pick-author, filters, stats, update quick|full, and the
     actions on repo#number keys (ITEM_ACTIONS).
     """
     if len(argv) < 2:
@@ -4255,8 +4365,24 @@ def manage_helper(argv: Sequence[str]) -> int:
     session = Session.load(Path(argv[0]))
     action, rest = argv[1], list(argv[2:])
     args = helper_args(session)
+    key = rest[0] if rest else ""
     if action == "preview":
-        act_preview(session, args, rest[0] if rest else "")
+        print(preview_text(session, args, key), end="")
+        return 0
+    if action == "print":
+        act_print(session, args, key)
+        return 0
+    if action == "print-action":
+        print(print_action(session, key))
+        return 0
+    if action == "screen":
+        act_screen(session, args, key)
+        return 0
+    if action == "after-screen":
+        request = session.print_request_file
+        if request.is_file():
+            print(print_action(session, request.read_text(encoding="utf-8")))
+            request.unlink()
         return 0
     if action == "open":
         for url in rest:
@@ -4887,6 +5013,7 @@ def build_parser(
             "   # your open pull requests",
             "-A --ready   # everyone's pull requests ready to merge",
             "-o age -R --save-view   # oldest first; remember the view on exit",
+            "--preview-mode fullscreen   # previews on the whole terminal",
             "-I -d 30   # merge without questions, 30 seconds apart",
         ),
     )
@@ -4933,6 +5060,19 @@ def build_parser(
         "${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json; options still "
         "change it (env: PR_MANAGER_SAVE_VIEW, default: false)",
         "--no-save-view",
+    )
+    previewing = manage.add_argument_group("Preview")
+    previewing.add_argument(
+        "--preview-mode",
+        choices=PREVIEW_MODES,
+        default=None,
+        help=(
+            "Where the preview key (ctrl-o) shows a pull request: window (fzf's "
+            "preview window beside the list, which follows the cursor; esc or q "
+            "closes it) or fullscreen (the whole terminal until a key). The print "
+            "key (alt-e) prints the preview of the current pull request and quits "
+            "in both (env: PR_MANAGER_PREVIEW_MODE, default: window)"
+        ),
     )
     acting = manage.add_argument_group("Actions")
     add_toggle(

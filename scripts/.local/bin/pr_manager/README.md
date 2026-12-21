@@ -50,7 +50,8 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | Key | Action |
 |---|---|
 | `enter` | Open the selected pull requests (the current one when none is selected) in the browser |
-| `ctrl-o` | Toggle the preview: state, branches, reviews, review requests, checks, files and the description, read from GitHub once per pull request and session |
+| `ctrl-o` | Toggle the preview: state, branches, reviews, review requests, checks, files and the description, read from GitHub once per pull request and session. With `--preview-mode window` (the default) it opens in fzf's preview window beside the list and follows the cursor; with `fullscreen` it is shown on the whole terminal until a key |
+| `alt-e` | Print the preview of the current pull request to standard output and quit (from the list, or from the fullscreen preview); colored only when standard output is a terminal, so `pr-manager manage > pr.txt` keeps it as plain text |
 | `ctrl-y` | Copy the URLs (`pbcopy`, `wl-copy`, `xclip` or `xsel`) |
 | `alt-m` | Merge: pull requests that are not ready are skipped with the reason, the rest are listed and merged as by `merge` (questions, `--delay`) |
 | `alt-p` | Approve (your own pull requests are skipped; GitHub refuses them), after one question |
@@ -69,10 +70,10 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | `alt-a` | Cycle the author: you (the owner of the token), everyone, the last login picked |
 | `alt-A` | Pick the author among the cached ones, or type a login |
 | `alt-t` | Edit the regex filters (repo, exclude-repo, title, exclude-title) and switch `ignore-case` for them; the header shows `/regex/i` when it is on |
-| `esc` | Close the preview when it is open, otherwise quit |
-| `q` | Close the preview when it is open, otherwise type a `q` in the search |
+| `esc` | Close the preview window when it is open, otherwise quit |
+| `q` | Close the preview window when it is open, otherwise type a `q` in the search |
 
-With `-I/--no-input` merging and approving do not ask (the key press is the confirmation). Every key can be changed with `PR_MANAGER_KEY_<ACTION>` in the environment or the config file (`OPEN`, `PREVIEW`, `COPY`, `MERGE`, `APPROVE`, `DRAFT`, `CLOSE`, `REFRESH`, `SELECT_ALL`, `REFRESH_SHOWN`, `MERGE_READY`, `QUICK`, `FULL`, `STATS`, `SAVE_VIEW`, `SORT`, `REVERSE`, `STATE`, `STATUS`, `MERGEABLE`, `READY`, `AUTHOR`, `PICK_AUTHOR`, `FILTERS`); an empty value turns the action off, two actions on one key are an error, and `config` lists them. For example `PR_MANAGER_KEY_OPEN=ctrl-o` and `PR_MANAGER_KEY_PREVIEW=enter` swap opening and previewing. `--save-view` (`PR_MANAGER_SAVE_VIEW=true`) starts from the view of the last run and saves it on exit in `${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json`; options given on the command line still change it. The view is written only on exit, so switching it off with `alt-S` before quitting keeps the view saved earlier.
+With `-I/--no-input` merging and approving do not ask (the key press is the confirmation). Every key can be changed with `PR_MANAGER_KEY_<ACTION>` in the environment or the config file (`OPEN`, `PREVIEW`, `PRINT`, `COPY`, `MERGE`, `APPROVE`, `DRAFT`, `CLOSE`, `REFRESH`, `SELECT_ALL`, `REFRESH_SHOWN`, `MERGE_READY`, `QUICK`, `FULL`, `STATS`, `SAVE_VIEW`, `SORT`, `REVERSE`, `STATE`, `STATUS`, `MERGEABLE`, `READY`, `AUTHOR`, `PICK_AUTHOR`, `FILTERS`); an empty value turns the action off, two actions on one key are an error, and `config` lists them. For example `PR_MANAGER_KEY_OPEN=ctrl-o` and `PR_MANAGER_KEY_PREVIEW=enter` swap opening and previewing. `--save-view` (`PR_MANAGER_SAVE_VIEW=true`) starts from the view of the last run and saves it on exit in `${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json`; options given on the command line still change it. The view is written only on exit, so switching it off with `alt-S` before quitting keeps the view saved earlier.
 
 **Settings** (command line, then environment, then config file `~/.config/pr-manager/pr-manager.conf` or `-c/--config`, then default):
 
@@ -88,6 +89,7 @@ With `-I/--no-input` merging and approving do not ask (the key press is the conf
 | No prompts | `-I/--no-input`, `--input` | `PR_MANAGER_NO_INPUT` | `false` |
 | Case-insensitive filters | `-i/--ignore-case`, `--no-ignore-case` | `PR_MANAGER_IGNORE_CASE` | `false` |
 | Keep the manage view | `--save-view`, `--no-save-view` | `PR_MANAGER_SAVE_VIEW` | `false` |
+| Where manage previews | `--preview-mode window\|fullscreen` | `PR_MANAGER_PREVIEW_MODE` | `window` |
 | Merge-all key in manage | `--allow-merge-ready`, `--no-allow-merge-ready` | `PR_MANAGER_ALLOW_MERGE_READY` | `false` |
 | Manage keys | none | `PR_MANAGER_KEY_<ACTION>` | see Manage |
 
