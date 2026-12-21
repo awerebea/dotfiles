@@ -1769,7 +1769,7 @@ class ManageTests(IsolatedTestCase):
         self.assertIn("sort=repo ▲", header)
         self.assertIn("alt-m merge", header)
         self.assertIn("execute(", picker.bind("alt-m"))
-        self.assertIn("toggle-preview", picker.bind("ctrl-o"))
+        self.assertEqual(self.shell_action(picker.bind("ctrl-o"), ""), "show-preview")
         # merging everything shown is off unless asked for
         self.assertEqual(picker.bind("alt-M"), "")
         self.assertNotIn("merge ready shown", header)
@@ -2139,7 +2139,7 @@ class ManageTests(IsolatedTestCase):
         os.environ["PR_MANAGER_KEY_INFO"] = "enter"
         os.environ["PR_MANAGER_KEY_CLOSE"] = ""
         _, _, _, picker = self.manage()
-        self.assertEqual(picker.bind("enter"), "toggle-preview")
+        self.assertEqual(self.shell_action(picker.bind("enter"), ""), "show-preview")
         self.assertIn("execute-silent", picker.bind("ctrl-o"))
         self.assertEqual(picker.bind("alt-x"), "")
         os.environ["PR_MANAGER_KEY_MERGE"] = "enter"
@@ -2181,79 +2181,118 @@ class ManageTests(IsolatedTestCase):
         _, _, _, picker = self.manage("-t", "ready", actions=(("update", "quick"),))
         self.assertIn(note, picker.results[0][1])
 
+    CLOSING = "hide-preview+show-input+show-header"
+    SIDE_LABEL = " ctrl-o/esc/q close  alt-z fullscreen  alt-p print & quit "
+    FULL_LABEL = (
+        " ctrl-o/esc/q close  alt-z beside  alt-p print & quit  shift-up/down scroll "
+    )
+
+    def shell_action(self, bind: str, lines: str, label: str = "") -> str:
+        """What a transform binding answers with FZF_PREVIEW_LINES set to
+        `lines` (empty: the info is not shown) and FZF_PREVIEW_LABEL."""
+        self.assertTrue(bind.startswith("transform"), bind)
+        script = bind[len("transform") + 1 : -1]
+        env = {**os.environ, "FZF_PREVIEW_LINES": lines, "FZF_PREVIEW_LABEL": label}
+        return subprocess.check_output(["sh", "-c", script], env=env, text=True).strip()
+
+    @staticmethod
+    def option(picker: Picker, name: str) -> str:
+        return next(a for a in picker.command if a.startswith(f"--{name}="))
+
     def test_esc_and_q_close_the_info_first(self) -> None:
         _, _, _, picker = self.manage()
         for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
-            command = picker.bind(key).removeprefix("transform:")
-            for lines, action in (("20", "hide-preview"), ("", otherwise)):
-                env = {**os.environ, "FZF_PREVIEW_LINES": lines}
-                out = subprocess.check_output(["sh", "-c", command], env=env, text=True)
-                self.assertEqual(out.strip(), action)
+            for lines, action in (("20", self.CLOSING), ("", otherwise)):
+                self.assertEqual(self.shell_action(picker.bind(key), lines), action)
         # a key used for something else keeps its action
         os.environ["PR_MANAGER_KEY_STATS"] = "q"
         self.assertIn(" stats", self.manage()[3].bind("q"))
         os.environ["PR_MANAGER_KEY_INFO"] = ""
         self.assertEqual(self.manage()[3].bind("esc"), "")
 
-    def shell_action(self, bind: str, lines: str) -> str:
-        """What a transform binding answers with FZF_PREVIEW_LINES set to
-        `lines` (empty: the info is not shown)."""
-        env = {**os.environ, "FZF_PREVIEW_LINES": lines}
-        command = bind.removeprefix("transform:")
-        return subprocess.check_output(
-            ["sh", "-c", command], env=env, text=True
-        ).strip()
-
     def test_info_modes(self) -> None:
         _, _, _, picker = self.manage()
-        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
-        self.assertIn("--preview-window=right,50%,hidden,wrap", picker.command)
-        header = next(a for a in picker.command if a.startswith("--header="))
+        self.assertEqual(
+            self.option(picker, "preview-window"),
+            "--preview-window=right,50%,wrap,hidden",
+        )
+        self.assertEqual(
+            self.option(picker, "preview-label"), f"--preview-label={self.SIDE_LABEL}"
+        )
+        header = self.option(picker, "header")
         self.assertIn("ctrl-o info  alt-p print & quit", header)
         self.assertIn("alt-k approve", header)
-        opening = "show-preview+hide-input+hide-header"
-        closing = "hide-preview+show-input+show-header"
+        self.assertNotIn("alt-z", header)  # only in the label of the window
+        # the info key opens the info in the mode its label tells, and closes
+        # it with the prompt and the header shown again
+        info = picker.bind("ctrl-o")
+        self.assertEqual(self.shell_action(info, "", self.SIDE_LABEL), "show-preview")
+        self.assertEqual(
+            self.shell_action(info, "", self.FULL_LABEL),
+            "show-preview+hide-input+hide-header",
+        )
+        self.assertEqual(self.shell_action(info, "20", self.SIDE_LABEL), self.CLOSING)
         for mode in (("--info-mode", "fullscreen"), ()):
             if not mode:
                 os.environ["PR_MANAGER_INFO_MODE"] = "fullscreen"
             _, _, _, picker = self.manage(*mode)
-            self.assertIn("--preview-window=up,99%,hidden,wrap", picker.command)
-            # the info key, esc and q close it with the prompt and the header
-            # shown again; otherwise they open it, quit and type a q
-            for key, otherwise in (
-                ("ctrl-o", opening),
-                ("esc", "abort"),
-                ("q", "put(q)"),
-            ):
-                self.assertEqual(self.shell_action(picker.bind(key), "20"), closing)
-                self.assertEqual(self.shell_action(picker.bind(key), ""), otherwise)
+            self.assertEqual(
+                self.option(picker, "preview-window"),
+                "--preview-window=up,99%,wrap,hidden",
+            )
+            self.assertEqual(
+                self.option(picker, "preview-label"),
+                f"--preview-label={self.FULL_LABEL}",
+            )
         os.environ["PR_MANAGER_INFO_MODE"] = "side"
         code, _, err, _ = self.manage()
         self.assertEqual(code, 1)
         self.assertIn("PR_MANAGER_INFO_MODE", err)
 
-    def test_fullscreen_info_needs_fzf_0_59(self) -> None:
-        self.fzf_version = (0, 58, 0)
-        _, _, _, picker = self.manage("--info-mode", "fullscreen")
-        self.assertIn("--preview-window=right,50%,hidden,wrap", picker.command)
-        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
-
-    def test_info_window_label_shows_its_keys(self) -> None:
+    def test_info_mode_key_switches_while_the_info_is_shown(self) -> None:
         _, _, _, picker = self.manage()
-        label = next(a for a in picker.command if a.startswith("--preview-label="))
+        switch = picker.bind("alt-z")
         self.assertEqual(
-            label,
-            "--preview-label= ctrl-o/esc/q close  alt-p print & quit  "
-            "shift-up/down scroll ",
+            self.shell_action(switch, "20", self.SIDE_LABEL),
+            "change-preview-window(up,99%,wrap)+"
+            f"change-preview-label({self.FULL_LABEL})+hide-input+hide-header",
         )
-        # keys that other actions use do not close it; no print key, no hint
+        self.assertEqual(
+            self.shell_action(switch, "20", self.FULL_LABEL),
+            "change-preview-window(right,50%,wrap)+"
+            f"change-preview-label({self.SIDE_LABEL})+show-input+show-header",
+        )
+        self.assertEqual(self.shell_action(switch, "", self.SIDE_LABEL), "")
+
+    def test_info_mode_key_can_be_turned_off(self) -> None:
+        os.environ["PR_MANAGER_KEY_INFO_MODE"] = ""
         os.environ["PR_MANAGER_KEY_STATS"] = "q"
         os.environ["PR_MANAGER_KEY_PRINT"] = ""
         _, _, _, picker = self.manage()
-        label = next(a for a in picker.command if a.startswith("--preview-label="))
+        self.assertEqual(picker.bind("alt-z"), "")
+        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
+        label = " ctrl-o/esc close "
         self.assertEqual(
-            label, "--preview-label= ctrl-o/esc close  shift-up/down scroll "
+            self.option(picker, "preview-label"), f"--preview-label={label}"
         )
+        _, _, _, picker = self.manage("--info-mode", "fullscreen")
+        label = " ctrl-o/esc close  shift-up/down scroll "
+        info = picker.bind("ctrl-o")
+        self.assertEqual(
+            self.shell_action(info, "", label), "show-preview+hide-input+hide-header"
+        )
+        self.assertEqual(self.shell_action(info, "20", label), self.CLOSING)
+
+    def test_fullscreen_info_needs_fzf_0_59(self) -> None:
+        self.fzf_version = (0, 58, 0)
+        _, _, _, picker = self.manage("--info-mode", "fullscreen")
+        self.assertEqual(
+            self.option(picker, "preview-window"),
+            "--preview-window=right,50%,wrap,hidden",
+        )
+        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
+        self.assertEqual(picker.bind("alt-z"), "")
+        self.assertNotIn("alt-z", self.option(picker, "preview-label"))
 
     def test_print_key_prints_the_info_in_place_of_fzf(self) -> None:
         _, _, _, picker = self.manage(

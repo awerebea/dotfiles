@@ -147,7 +147,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -393,7 +393,8 @@ SETTINGS = (
 @dataclass(frozen=True)
 class KeyAction:
     """A key of the manage picker: its action, default key, the label of
-    its hint and the hint line it is shown on (pr, list or view)."""
+    its hint and the hint line it is shown on (pr, list or view; info: in
+    the label of the info window only)."""
 
     name: str
     default: str
@@ -410,6 +411,7 @@ KEY_ACTIONS = (
     KeyAction("open", "enter", "open", "pr"),
     KeyAction("info", "ctrl-o", "info", "pr"),
     KeyAction("print", "alt-p", "print & quit", "pr"),
+    KeyAction("info_mode", "alt-z", "switch info mode", "info"),
     KeyAction("copy", "ctrl-y", "copy URL", "pr"),
     KeyAction("merge", "alt-m", "merge", "pr"),
     KeyAction("approve", "alt-k", "approve", "pr"),
@@ -2867,6 +2869,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
 FZF_MIN_VERSION = (0, 56, 0)  # --id-nth
 FZF_FULLSCREEN_VERSION = (0, 59, 0)  # hide-input, for --info-mode fullscreen
+# The info window beside the list and over the whole picker (fzf allows 99%)
+SIDE_WINDOW = "right,50%,wrap"
+FULLSCREEN_WINDOW = "up,99%,wrap"
 FZF_CANCELLED = 130
 FZF_NO_MATCH = 1
 FZF_GUTTER = 3  # columns fzf takes for its pointer and marker
@@ -3407,13 +3412,22 @@ def clipboard_command() -> list[str] | None:
     return None
 
 
-def info_label(closers: Sequence[str], print_key: str) -> str:
-    """The label of the info window: the keys that close it, print it and
-    scroll it, colored as the hints of the header."""
+def info_label(
+    closers: Sequence[str],
+    print_key: str,
+    switch: tuple[str, str] | None = None,
+    scroll: bool = True,
+) -> str:
+    """The label of the info window: the keys that close it, switch its
+    mode (`switch`: the key and the mode it switches to), print it and
+    scroll it (`scroll`), colored as the hints of the header."""
     hints = [("/".join(closers), "close")] if closers else []
+    if switch:
+        hints.append(switch)
     if print_key:
         hints.append((print_key, "print & quit"))
-    hints.append(("shift-up/down", "scroll"))
+    if scroll:
+        hints.append(("shift-up/down", "scroll"))
     text = "  ".join(
         f"{paint(key, COLOR_YELLOW_BOLD)} {paint(label, COLOR_DIM)}"
         for key, label in hints
@@ -3443,7 +3457,10 @@ def fzf_command(
     pull request under the cursor in fzf's preview window, which follows
     the cursor: beside the list (preview), or over the whole picker with
     the prompt and the header hidden (fullscreen). The key, esc and q close
-    it. The print key ends fzf with the info printed in its place.
+    it, and the info mode key switches between the two while it is shown;
+    the info key opens it in the mode used last. The label of the window
+    tells the mode ($FZF_PREVIEW_LABEL): it names the mode the switch key
+    goes to. The print key ends fzf with the info printed in its place.
     """
     helper = helper_command(session)
     show = f"transform:{helper} show"
@@ -3455,23 +3472,65 @@ def fzf_command(
         command = f"{helper} {action} {{+1}}"
         return f"{fzf_action('execute', command)}+clear-multi+{show}"
 
-    fullscreen = info_mode == "fullscreen"
-    if fullscreen:
-        opening = "show-preview+hide-input+hide-header"
-        closing = "hide-preview+show-input+show-header"
-    else:
-        opening, closing = "show-preview", "hide-preview"
+    switching = "info_mode" in keys
+    flexible = switching or info_mode == "fullscreen"
+    closers = []
+    if "info" in keys:
+        closers.append(keys["info"])
+        # esc and q close the info first, unless other actions use them
+        closers += [key for key in ("esc", "q") if key not in keys.values()]
+    labels = {
+        mode: info_label(
+            closers,
+            keys.get("print", ""),
+            (keys["info_mode"], target) if switching else None,
+            # beside the list the window is too narrow for every hint
+            scroll=mode == "fullscreen",
+        )
+        for mode, target in (("preview", "fullscreen"), ("fullscreen", "beside"))
+    }
+    side = "show-input+show-header"
+    full = "hide-input+hide-header"
+    closing = f"hide-preview+{side}" if flexible else "hide-preview"
+    shown = '[ -n "$FZF_PREVIEW_LINES" ]'
+    in_fullscreen = f'[ "$FZF_PREVIEW_LABEL" = {shlex.quote(labels["fullscreen"])} ]'
+
+    def say(actions: str) -> str:
+        """A shell command that prints fzf actions for transform."""
+        return f"printf '%s\\n' {shlex.quote(actions)}"
 
     def when_shown(otherwise: str) -> str:
         """Close the info when it is shown, otherwise `otherwise`; fzf sets
         the variable only while the preview window is open."""
+        script = f"if {shown}; then {say(closing)}; else {say(otherwise)}; fi"
+        return fzf_action("transform", script)
+
+    def switch_to(mode: str) -> str:
+        window = FULLSCREEN_WINDOW if mode == "fullscreen" else SIDE_WINDOW
         return (
-            f'transform:[ -n "$FZF_PREVIEW_LINES" ] && echo {shlex.quote(closing)} '
-            f"|| echo {shlex.quote(otherwise)}"
+            f"{fzf_action('change-preview-window', window)}+"
+            f"{fzf_action('change-preview-label', labels[mode])}+"
+            f"{full if mode == 'fullscreen' else side}"
         )
 
+    if not flexible:
+        info = "toggle-preview"
+    elif not switching:
+        info = when_shown(f"show-preview+{full}")
+    else:
+        info = fzf_action(
+            "transform",
+            f"if {shown}; then {say(closing)}; elif {in_fullscreen}; then "
+            f"{say(f'show-preview+{full}')}; else {say('show-preview')}; fi",
+        )
     actions: dict[str, str] = {
-        "info": when_shown(opening) if fullscreen else "toggle-preview",
+        "info": info,
+        "info_mode": fzf_action(
+            "transform",
+            f"if {shown}; then if {in_fullscreen}; then "
+            f"{say(switch_to('preview'))}; else {say(switch_to('fullscreen'))}; "
+            "fi; fi",
+        ),
         "print": f"transform:{helper} print-action {{1}}",
         "select_all": "toggle-all",
         "merge": item("merge"),
@@ -3501,18 +3560,15 @@ def fzf_command(
         copy = f"printf '%s\\n' {{+2}} | {shlex.join(clipboard)}"
         actions["copy"] = fzf_action("execute-silent", copy)
     binds += [f"{key}:{actions[name]}" for name, key in keys.items() if name in actions]
-    closers = []
     if "info" in keys:
-        closers.append(keys["info"])
-        # esc and q close the info first, unless other actions use them
         for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
-            if key not in keys.values():
+            if key in closers:
                 binds.append(f"{key}:{when_shown(otherwise)}")
-                closers.append(key)
+    start = FULLSCREEN_WINDOW if info_mode == "fullscreen" else SIDE_WINDOW
     window = [
         f"--preview={helper} preview {{1}}",
-        f"--preview-window={'up,99%' if fullscreen else 'right,50%'},hidden,wrap",
-        f"--preview-label={info_label(closers, keys.get('print', ''))}",
+        f"--preview-window={start},hidden",
+        f"--preview-label={labels[info_mode]}",
     ]
     return [
         fzf,
@@ -3678,10 +3734,11 @@ def cmd_manage(args: argparse.Namespace) -> int:
         session.message = ""
         session.save()
         info_mode = args.info_mode
-        if info_mode == "fullscreen" and fzf_version < FZF_FULLSCREEN_VERSION:
+        if fzf_version < FZF_FULLSCREEN_VERSION:
             wanted = ".".join(map(str, FZF_FULLSCREEN_VERSION))
             logging.info("The fullscreen info needs fzf %s; showing it beside", wanted)
             info_mode = "preview"
+            keys.pop("info_mode", None)
         header = session.header_file.read_text()
         command = fzf_command(fzf, session, keys, header, info_mode)
         with interrupts_left_to_children():
@@ -5037,9 +5094,10 @@ def build_parser(
         help=(
             "Where the info key (ctrl-o) shows a pull request: preview (fzf's "
             "preview window beside the list) or fullscreen (over the whole "
-            "picker, fzf 0.59 or newer); it follows the cursor, and the key, esc "
-            "or q close it. The print key (alt-p) prints the info of the current "
-            "pull request and quits (env: PR_MANAGER_INFO_MODE, default: preview)"
+            "picker, fzf 0.59 or newer); it follows the cursor, the key, esc or q "
+            "close it, and alt-z switches the mode while it is shown. The print key "
+            "(alt-p) prints the info of the current pull request and quits (env: "
+            "PR_MANAGER_INFO_MODE, default: preview)"
         ),
     )
     acting = manage.add_argument_group("Actions")

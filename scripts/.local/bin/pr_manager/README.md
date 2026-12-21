@@ -50,7 +50,8 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | Key | Action |
 |---|---|
 | `enter` | Open the selected pull requests (the current one when none is selected) in the browser |
-| `ctrl-o` | Show or hide the info of the pull request under the cursor: state, branches, reviews, review requests, checks, files and the description, read from GitHub once per pull request and session. It follows the cursor. With `--info-mode preview` (the default) it opens in fzf's preview window beside the list; with `fullscreen` (fzf 0.59 or newer, otherwise beside) the window covers the picker, hiding the prompt and the header, with the current row and the one next to it still shown. The label of the window shows the keys that close (the info key, `esc`, `q`), print and scroll (`shift-up`/`shift-down`, or the mouse) it |
+| `ctrl-o` | Show or hide the info of the pull request under the cursor: state, branches, reviews, review requests, checks, files and the description, read from GitHub once per pull request and session. It follows the cursor. With `--info-mode preview` (the default) it opens in fzf's preview window beside the list; with `fullscreen` (fzf 0.59 or newer, otherwise beside) the window covers the picker, hiding the prompt and the header, with a few rows of the list still shown. `alt-z` switches between the two while the info is shown, and the info key opens it in the mode used last. The label of the window shows the keys that close (the info key, `esc`, `q`), switch, print and, in fullscreen, scroll (`shift-up`/`shift-down`, or the mouse) it |
+| `alt-z` | Switch the info between beside the list and fullscreen while it is shown (fzf 0.59 or newer); its hint is only in the label of the info window |
 | `alt-p` | Print the info of the pull request under the cursor to standard output and quit, whether the info is shown or not; colored only when standard output is a terminal, so `pr-manager manage > pr.txt` keeps it as plain text |
 | `ctrl-y` | Copy the URLs (`pbcopy`, `wl-copy`, `xclip` or `xsel`) |
 | `alt-m` | Merge: pull requests that are not ready are skipped with the reason, the rest are listed and merged as by `merge` (questions, `--delay`) |
@@ -73,7 +74,7 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | `esc` | Close the info when it is shown, otherwise quit |
 | `q` | Close the info when it is shown, otherwise type a `q` in the search |
 
-With `-I/--no-input` merging and approving do not ask (the key press is the confirmation). Every key can be changed with `PR_MANAGER_KEY_<ACTION>` in the environment or the config file (`OPEN`, `INFO`, `PRINT`, `COPY`, `MERGE`, `APPROVE`, `DRAFT`, `CLOSE`, `REFRESH`, `SELECT_ALL`, `REFRESH_SHOWN`, `MERGE_READY`, `QUICK`, `FULL`, `STATS`, `SAVE_VIEW`, `SORT`, `REVERSE`, `STATE`, `STATUS`, `MERGEABLE`, `READY`, `AUTHOR`, `PICK_AUTHOR`, `FILTERS`); an empty value turns the action off, two actions on one key are an error, and `config` lists them. For example `PR_MANAGER_KEY_OPEN=ctrl-o` and `PR_MANAGER_KEY_INFO=enter` swap opening and showing the info. `--save-view` (`PR_MANAGER_SAVE_VIEW=true`) starts from the view of the last run and saves it on exit in `${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json`; options given on the command line still change it. The view is written only on exit, so switching it off with `alt-S` before quitting keeps the view saved earlier.
+With `-I/--no-input` merging and approving do not ask (the key press is the confirmation). Every key can be changed with `PR_MANAGER_KEY_<ACTION>` in the environment or the config file (`OPEN`, `INFO`, `INFO_MODE`, `PRINT`, `COPY`, `MERGE`, `APPROVE`, `DRAFT`, `CLOSE`, `REFRESH`, `SELECT_ALL`, `REFRESH_SHOWN`, `MERGE_READY`, `QUICK`, `FULL`, `STATS`, `SAVE_VIEW`, `SORT`, `REVERSE`, `STATE`, `STATUS`, `MERGEABLE`, `READY`, `AUTHOR`, `PICK_AUTHOR`, `FILTERS`); an empty value turns the action off, two actions on one key are an error, and `config` lists them. For example `PR_MANAGER_KEY_OPEN=ctrl-o` and `PR_MANAGER_KEY_INFO=enter` swap opening and showing the info. `--save-view` (`PR_MANAGER_SAVE_VIEW=true`) starts from the view of the last run and saves it on exit in `${XDG_STATE_HOME:-~/.local/state}/pr-manager/view.json`; options given on the command line still change it. The view is written only on exit, so switching it off with `alt-S` before quitting keeps the view saved earlier.
 
 **Settings** (command line, then environment, then config file `~/.config/pr-manager/pr-manager.conf` or `-c/--config`, then default):
 
@@ -89,7 +90,7 @@ With `-I/--no-input` merging and approving do not ask (the key press is the conf
 | No prompts | `-I/--no-input`, `--input` | `PR_MANAGER_NO_INPUT` | `false` |
 | Case-insensitive filters | `-i/--ignore-case`, `--no-ignore-case` | `PR_MANAGER_IGNORE_CASE` | `false` |
 | Keep the manage view | `--save-view`, `--no-save-view` | `PR_MANAGER_SAVE_VIEW` | `false` |
-| Where manage shows the info | `--info-mode preview\|fullscreen` | `PR_MANAGER_INFO_MODE` | `preview` |
+| Where manage first shows the info (`alt-z` switches it) | `--info-mode preview\|fullscreen` | `PR_MANAGER_INFO_MODE` | `preview` |
 | Merge-all key in manage | `--allow-merge-ready`, `--no-allow-merge-ready` | `PR_MANAGER_ALLOW_MERGE_READY` | `false` |
 | Manage keys | none | `PR_MANAGER_KEY_<ACTION>` | see Manage |
 
