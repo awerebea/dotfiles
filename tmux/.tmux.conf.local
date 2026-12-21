@@ -835,8 +835,8 @@ set -g @fingers-alt-action ':paste:'
 
 
 set -g @plugin 'sainnhe/tmux-fzf'
-bind-key "M-f" command-prompt { find-window -Z "%%" }
-TMUX_FZF_LAUNCH_KEY="f" # prefix Alt-f
+bind-key "M-f" command-prompt { find-window -Z "%%" } # prefix Alt-f
+TMUX_FZF_LAUNCH_KEY="f" # prefix f
 
 
 set -g @plugin 'wfxr/tmux-fzf-url'
