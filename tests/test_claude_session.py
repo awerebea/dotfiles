@@ -109,18 +109,25 @@ class Base(unittest.TestCase):
         return r.stdout
 
     def run_tty(
-        self, *args: str, keys: tuple[str, ...] = (), width: int = 200, **env: str
+        self,
+        *args: str,
+        keys: tuple[str, ...] = (),
+        width: int = 200,
+        prompt: str = r"\([yY]\|[nN]\): ",
+        all_tty: bool = False,
+        **env: str,
     ) -> tuple[int, str, str]:
         """Run with stdin and stderr on a terminal; return (exit code, stdout,
-        terminal output). Each of `keys` answers the next '(y|N): ' prompt;
-        sent earlier it would be dropped, as the script flushes its input."""
+        terminal output). Each of `keys` answers the next `prompt` (a regex);
+        sent earlier it would be dropped, as the script flushes its input.
+        `all_tty` puts stdout on the terminal too, as fzf's execute does."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
         with tempfile.TemporaryFile() as out:
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(SCRIPT), *args],
                 stdin=slave,
-                stdout=out,
+                stdout=slave if all_tty else out,
                 stderr=slave,
                 env={**self.env, **env},
                 cwd=self.root,
@@ -144,7 +151,7 @@ class Base(unittest.TestCase):
                         break
                     screen += data
                     plain = ANSI.sub("", screen.decode(errors="replace"))
-                    prompts = len(re.findall(r"\([yY]\|[nN]\): ", plain))
+                    prompts = len(re.findall(prompt, plain))
                     if answered < min(prompts, len(keys)):
                         # Let it switch the terminal to single key input
                         time.sleep(0.2)
@@ -682,6 +689,57 @@ class TestInfo(Base):
         self.assertIn(TWO, self.ok("info", "same", cwd=self.home / "other"))
 
 
+class TestPreview(Base):
+    """_preview, what the picker's info pane shows."""
+
+    def rows(self, session_id: str) -> dict[str, str]:
+        out = self.ok("_preview", session_id)
+        return dict(
+            re.split(r"\s+: ", line, maxsplit=1)
+            for line in out.splitlines()
+            if re.match(r"[a-z ]+ : ", line)
+        )
+
+    def test_any_session(self) -> None:
+        self.three_sessions()
+        self.transcript("44444444-x", cwd="loose")
+        self.ok("remove", "gamma")
+        self.open_session(TWO, "beta now")
+        self.assertEqual(self.rows(ONE)["name"], "alpha")
+        self.assertEqual(self.rows(ONE)["status"], "closed")
+        self.assertEqual(self.rows(TWO)["name"], "beta now")
+        self.assertTrue(self.rows(TWO)["status"].startswith("open (pid"))
+        self.assertEqual(self.rows(THREE)["status"], "closed, removed from the list")
+        unnamed = self.rows("44444444-x")
+        self.assertEqual(unnamed["name"], "(unnamed)")
+        self.assertEqual(unnamed["directory"], str(self.home / "loose"))
+
+    def test_wait_for_a_closing_key(self) -> None:
+        self.three_sessions()
+        code, out, screen = self.run_tty(
+            "_preview",
+            "--wait=ctrl-o",
+            ONE,
+            keys=("x\x0f",),  # x is ignored, ctrl-o closes
+            prompt=r"back to the list",
+            all_tty=True,
+        )
+        self.assertEqual((code, out), (0, ""), screen)
+        self.assertIn(ONE, screen)
+        self.assertIn("ctrl-o, esc, q: back to the list", screen)
+        # Without a terminal it does not wait
+        self.assertIn(ONE, self.ok("_preview", "--wait=ctrl-o", ONE))
+        self.assertEqual(self.ok("_preview", ""), "")
+
+    def test_unknown_session(self) -> None:
+        r = self.run_py("_preview", ONE)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"Session not found: {ONE}", r.stderr)
+
+    def test_hidden_from_help(self) -> None:
+        self.assertNotIn("_preview", self.ok("-h"))
+
+
 class TestRename(Base):
     def test_writes_transcript_and_registry(self) -> None:
         path = self.transcript(ONE, "alpha")
@@ -1063,12 +1121,80 @@ class TestPicker(Base):
         self.assertEqual(self.names()[ONE], "alpha")
         self.assertEqual(self.fzf_runs(), 3)
 
-    def test_info(self) -> None:
-        self.answer(self.pick(ONE, action="info"))
+    def test_info_pane(self) -> None:
+        self.run_tty("manage")
+        args = self.fzf_args()
+        self.assertIn("--bind=ctrl-o:toggle-preview", args)
+        self.assertIn("--with-shell=sh -c", args)
+        self.assertIn("--preview-window=right,50%,hidden,wrap", args)
+        self.assertFalse(any("print(info)" in arg for arg in args))
+        # esc and q close the pane before they quit or type
+        binds = [arg for arg in args if arg.startswith(("--bind=esc:", "--bind=q:"))]
+        self.assertEqual(len(binds), 2)
+        self.assertIn("hide-preview", binds[0])
+        self.assertIn("'abort'", binds[0])
+        self.assertIn("'put(q)'", binds[1])
+        # What fzf runs for the pane, with the row's session ID for {1}
+        preview = next(a for a in args if a.startswith("--preview="))
+        command = preview.removeprefix("--preview=").replace("{1}", ONE)
+        r = subprocess.run(
+            ["sh", "-c", command],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"session id \033[0m : \033[35m{ONE}", r.stdout)
+
+    def test_info_pane_keys(self) -> None:
+        self.run_tty("manage", "-C", "never", CLAUDE_SESSION_KEY_INFO="q")
+        args = self.fzf_args()
+        self.assertIn("--bind=q:toggle-preview", args)
+        self.assertFalse(any(a.startswith("--bind=q:transform") for a in args))
+        self.assertIn("--color never", next(a for a in args if "--preview=" in a))
+
+    def test_info_fullscreen(self) -> None:
+        for env in ({"CLAUDE_SESSION_INFO_MODE": "fullscreen"}, {}):
+            (self.fake_dir / "fzf.count").unlink(missing_ok=True)
+            args = ("-i", "fullscreen") if not env else ()
+            self.run_tty("manage", *args, **env)
+            binds = [a for a in self.fzf_args() if a.startswith("--bind=ctrl-o:")]
+            self.assertEqual(len(binds), 1)
+            self.assertTrue(binds[0].startswith("--bind=ctrl-o:execute("), binds)
+            self.assertIn("_preview", binds[0])
+            self.assertIn("--wait=ctrl-o", binds[0])
+            # esc and q keep their usual meaning
+            self.assertFalse(
+                any(a.startswith(("--bind=esc:", "--bind=q:")) for a in self.fzf_args())
+            )
+        r = self.run_py("list", "-i", "sideways")
+        self.assertEqual(r.returncode, 2)
+        r = self.run_py("list", CLAUDE_SESSION_INFO_MODE="sideways")
+        self.assertIn("CLAUDE_SESSION_INFO_MODE must be one of", r.stderr)
+
+    def test_print_key(self) -> None:
+        for mode in ("preview", "fullscreen"):
+            (self.fake_dir / "fzf.count").unlink(missing_ok=True)
+            self.run_tty("manage", "-i", mode)
+            bind = next(
+                a for a in self.fzf_args() if a.startswith("--bind=alt-p:become(")
+            )
+            self.assertIn("@@claude-session-print@@", bind)
+            self.assertIn("_preview", bind)
+            self.assertIn("alt-p", ANSI.sub("", self.fzf_header()))
+        # What fzf prints when the key ends it: the mark, then the info
+        (self.fake_dir / "fzf.count").unlink()
+        self.answer("@@claude-session-print@@\nthe \033[1minfo\033[0m\n")
         code, out, _ = self.run_tty("manage")
+        self.assertEqual((code, out), (0, "the info\n"))
+        self.assertIsNone(self.ran("claude"))
+
+    def test_info_command_picks(self) -> None:
+        self.answer(self.pick(ONE))
+        code, out, _ = self.run_tty("info")
         self.assertEqual(code, 0)
         self.assertIn(ONE, out)
-        self.assertIsNone(self.ran("claude"))
 
     def test_fork(self) -> None:
         self.answer(self.pick(ONE, action="fork"), "alpha-fork\n")

@@ -820,13 +820,20 @@ The query matches the name and directory columns only.
 | `ctrl-d`     | Remove the selected sessions from the list (asks first)       |
 | `ctrl-alt-d` | Delete the selected sessions' data, closing open ones (asks)  |
 | `ctrl-r`     | Rename the session under the cursor                           |
-| `ctrl-o`     | Show its info                                                 |
+| `ctrl-o`     | Show or hide its info; `esc`, `q` hide it too (see below)     |
+| `alt-p`      | Print its info and quit                                       |
 | `alt-n`      | Fork it into a new session, asking for the fork's name        |
 | `alt-a`      | Cycle the sessions shown: named, all, unnamed                 |
 | `alt-t`      | Show or hide the AI title column                              |
 | `alt-c`      | Cycle the date columns: last active, created, both            |
 | `alt-s`      | Cycle the sort: last active, created, name, directory, status |
 | `alt-r`      | Reverse the sort order                                        |
+
+The info key shows the session beside the list, following the cursor
+(`-i/--info-mode preview`, the default), or on the whole screen until `ctrl-o`,
+`esc` or `q` (`fullscreen`). The print key works in both modes: it ends the
+picker and prints the info on stdout, so that it can be piped or kept in the
+scrollback.
 
 The view keys last until the picker closes; their defaults come from the
 options below. Dates sort newest first, names and directories A-Z, statuses
@@ -872,14 +879,15 @@ command line wins over the environment, which wins over the file.
 | `CLAUDE_SESSION_REVERSE=1`    | Reverse the sort order                        |
 | `CLAUDE_SESSION_DATE`         | `active`, `created` or `both`                 |
 | `CLAUDE_SESSION_AI_TITLE=1`   | Show the AI title column                      |
+| `CLAUDE_SESSION_INFO_MODE`    | `preview` (default) or `fullscreen`           |
 | `CLAUDE_SESSION_COLOR`        | `auto`, `always` or `never`                   |
 | `CLAUDE_SESSION_LOG_LEVEL`    | `error`, `warning` (default), `info`, `debug` |
 | `CLAUDE_SESSION_KEY_<ACTION>` | Picker key of an action, see below            |
 | `CLAUDE_SESSION_CLAUDE_BIN`   | The claude executable                         |
 | `CLAUDE_SESSION_REGISTRY`     | The registry file                             |
 
-The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `FORK`, `ALL`,
-`TITLES`, `DATES`, `SORT` and `REVERSE`, e.g. `CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
+The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `PRINT`, `FORK`,
+`ALL`, `TITLES`, `DATES`, `SORT` and `REVERSE`, e.g. `CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
 
 Output is colored where it goes to a terminal and plain where it is piped or
 redirected (`auto`, the default; stdout and stderr are judged separately).

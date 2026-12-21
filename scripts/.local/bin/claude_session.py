@@ -31,8 +31,9 @@ import fcntl
 import json
 import locale
 import logging
-import re
 import os
+import re
+import select
 import shlex
 import shutil
 import signal
@@ -50,7 +51,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -58,7 +59,7 @@ PROG_NAME = "claude-session"
 PROG = Path(sys.argv[0]).name
 # Short options that take a value. Used to enforce GNU rules that argparse does
 # not: `-c=x` is rejected instead of silently meaning `-c x`.
-SHORT_VALUE_OPTS = "crbdsCL"
+SHORT_VALUE_OPTS = "crbdsiCL"
 # Settings: environment variable names double as config file keys
 ENV_CONFIG = "CLAUDE_SESSION_CONFIG"
 ENV_REGISTRY = "CLAUDE_SESSION_REGISTRY"
@@ -73,10 +74,12 @@ ENV_KEY_TITLES = "CLAUDE_SESSION_KEY_TITLES"
 ENV_KEY_DATES = "CLAUDE_SESSION_KEY_DATES"
 ENV_KEY_SORT = "CLAUDE_SESSION_KEY_SORT"
 ENV_KEY_REVERSE = "CLAUDE_SESSION_KEY_REVERSE"
+ENV_KEY_PRINT = "CLAUDE_SESSION_KEY_PRINT"
 ENV_AI_TITLE = "CLAUDE_SESSION_AI_TITLE"
 ENV_DATE = "CLAUDE_SESSION_DATE"
 ENV_SORT = "CLAUDE_SESSION_SORT"
 ENV_REVERSE = "CLAUDE_SESSION_REVERSE"
+ENV_INFO_MODE = "CLAUDE_SESSION_INFO_MODE"
 ENV_COLOR = "CLAUDE_SESSION_COLOR"
 ENV_LOG_LEVEL = "CLAUDE_SESSION_LOG_LEVEL"
 CONFIG_KEYS = {
@@ -92,10 +95,12 @@ CONFIG_KEYS = {
     ENV_KEY_DATES,
     ENV_KEY_SORT,
     ENV_KEY_REVERSE,
+    ENV_KEY_PRINT,
     ENV_AI_TITLE,
     ENV_DATE,
     ENV_SORT,
     ENV_REVERSE,
+    ENV_INFO_MODE,
     ENV_COLOR,
     ENV_LOG_LEVEL,
 }
@@ -134,12 +139,14 @@ DEFAULT_KEY_TITLES = "alt-t"
 DEFAULT_KEY_DATES = "alt-c"
 DEFAULT_KEY_SORT = "alt-s"
 DEFAULT_KEY_REVERSE = "alt-r"
+DEFAULT_KEY_PRINT = "alt-p"
 # Picker action -> (setting, default key), in the order the header lists them
 PICKER_KEYS = {
     "remove": (ENV_KEY_REMOVE, DEFAULT_KEY_REMOVE),
     "purge": (ENV_KEY_PURGE, DEFAULT_KEY_PURGE),
     "rename": (ENV_KEY_RENAME, DEFAULT_KEY_RENAME),
     "info": (ENV_KEY_INFO, DEFAULT_KEY_INFO),
+    "print": (ENV_KEY_PRINT, DEFAULT_KEY_PRINT),
     "fork": (ENV_KEY_FORK, DEFAULT_KEY_FORK),
     "scope": (ENV_KEY_ALL, DEFAULT_KEY_ALL),
     "titles": (ENV_KEY_TITLES, DEFAULT_KEY_TITLES),
@@ -151,6 +158,15 @@ PICKER_KEYS = {
 VIEW_ACTIONS = ("scope", "titles", "dates", "sort", "reverse")
 # Values the view keys cycle through, the first one being the default
 SCOPES = ("named", "all", "unnamed")
+# Where the info key shows a session: in fzf's preview window, following the
+# cursor, or on the whole screen until a key; the first one is the default
+INFO_MODES = ("preview", "fullscreen")
+# The print key ends fzf with become, which runs the info command in fzf's
+# place; its output starts with this line, so that it is told from what fzf
+# prints itself
+PRINT_MARK = "@@claude-session-print@@"
+# Seconds to wait for the rest of an escape sequence, such as an arrow key
+ESCAPE_DRAIN = 0.05
 DATE_COLUMNS = ("active", "created", "both")
 SORT_KEYS = ("active", "created", "name", "path", "status")
 SORT_LABELS = {
@@ -237,6 +253,10 @@ class AppError(Exception):
     """An expected failure, reported as 'Error: <message>' with exit code 1."""
 
 
+class Printed(Exception):
+    """The print key printed the info of a session: exit with code 0."""
+
+
 log = logging.getLogger(PROG_NAME)
 
 LOG_LEVEL_HELP = (
@@ -317,31 +337,16 @@ def add_output_options(
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    # Options shared by all commands, accepted after the command name
-    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    common.add_argument(
-        "-c",
-        "--config",
-        metavar="FILE",
-        type=Path,
-        help=f"config file (env: {ENV_CONFIG}, default: {DEFAULT_CONFIG})",
-    )
-    common.add_argument(
-        "-r",
-        "--registry",
-        metavar="FILE",
-        help=f"registry file (env: {ENV_REGISTRY}, default: {DEFAULT_REGISTRY})",
-    )
-    add_output_options(common, after_command=True)
-    common.add_argument(
-        "--version",
-        action="version",
-        version=f"{PROG_NAME} {__version__}",
-        help="show the version and exit",
-    )
+def add_preview_command(commands: Any, common: argparse.ArgumentParser) -> None:
+    """What the picker's info and print keys run; not listed in the help."""
+    preview = commands.add_parser("_preview", parents=[common], allow_abbrev=False)
+    preview.add_argument("--wait", metavar="KEY", help="wait for KEY, esc or q")
+    preview.add_argument("session_id", metavar="SESSION_ID")
 
-    # Which sessions to show and how; for commands that list or pick sessions
+
+def scope_parser() -> argparse.ArgumentParser:
+    """Which sessions to show and how; for commands that list or pick
+    sessions."""
     scope = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     which = scope.add_mutually_exclusive_group()
     which.add_argument(
@@ -381,11 +386,49 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     scope.add_argument(
+        "-i",
+        "--info-mode",
+        choices=INFO_MODES,
+        help=(
+            "where the picker's info key shows a session: preview (beside the "
+            "list, following the cursor) or fullscreen (until the key, esc or "
+            f"q) (env: {ENV_INFO_MODE}, default: preview)"
+        ),
+    )
+    scope.add_argument(
         "-R",
         "--reverse",
         action="store_true",
         help=f"reverse the sort order (env: {ENV_REVERSE}=1)",
     )
+    return scope
+
+
+def build_parser() -> argparse.ArgumentParser:
+    # Options shared by all commands, accepted after the command name
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    common.add_argument(
+        "-c",
+        "--config",
+        metavar="FILE",
+        type=Path,
+        help=f"config file (env: {ENV_CONFIG}, default: {DEFAULT_CONFIG})",
+    )
+    common.add_argument(
+        "-r",
+        "--registry",
+        metavar="FILE",
+        help=f"registry file (env: {ENV_REGISTRY}, default: {DEFAULT_REGISTRY})",
+    )
+    add_output_options(common, after_command=True)
+    common.add_argument(
+        "--version",
+        action="version",
+        version=f"{PROG_NAME} {__version__}",
+        help="show the version and exit",
+    )
+
+    scope = scope_parser()
 
     def add_command(
         name: str, summary: str, scoped: bool = False, aliases: Sequence[str] = ()
@@ -467,7 +510,9 @@ def build_parser() -> argparse.ArgumentParser:
         f"  {DEFAULT_KEY_PURGE:<11} delete the selected sessions' data, "
         "closing open ones\n"
         f"  {DEFAULT_KEY_RENAME:<11} rename the session under the cursor\n"
-        f"  {DEFAULT_KEY_INFO:<11} show its info\n"
+        f"  {DEFAULT_KEY_INFO:<11} show or hide its info (see -i/--info-mode; "
+        "esc and q hide it too)\n"
+        f"  {DEFAULT_KEY_PRINT:<11} print its info and quit\n"
         f"  {DEFAULT_KEY_FORK:<11} fork it into a new session, asking for its "
         "name\n"
         f"  {'ctrl-t':<11} select, ctrl-y or enter: accept\n"
@@ -479,8 +524,8 @@ def build_parser() -> argparse.ArgumentParser:
         "directory, status\n"
         f"  {DEFAULT_KEY_REVERSE:<11} reverse the sort order\n"
         "Change them with CLAUDE_SESSION_KEY_<ACTION> (env or config), e.g.\n"
-        f"{ENV_KEY_PURGE}=ctrl-x; ACTION is REMOVE, PURGE, RENAME, INFO, FORK,\n"
-        "ALL, TITLES, DATES, SORT or REVERSE."
+        f"{ENV_KEY_PURGE}=ctrl-x; ACTION is REMOVE, PURGE, RENAME, INFO,\n"
+        "PRINT, FORK, ALL, TITLES, DATES, SORT or REVERSE."
     )
 
     fork = add_command(
@@ -557,6 +602,8 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument(
         "names", nargs="+", metavar="NAME", help="session names or IDs to remove"
     )
+
+    add_preview_command(commands, common)
 
     completion = add_command("completion", "Print a shell completion script")
     completion.add_argument("shell", choices=["zsh"], help="shell to complete for")
@@ -911,6 +958,8 @@ class View:
     reverse: bool = False
     # Skip the resume picker when the query matches a single session
     select_one: bool = False
+    # An INFO_MODES value: where the info key shows a session
+    info_mode: str = INFO_MODES[0]
 
     def date_columns(self) -> list[str]:
         """Date columns shown; the one sorted by always is."""
@@ -1453,12 +1502,63 @@ def picker_header(
     )
 
 
+def info_options(keys: dict[str, str], mode: str, registry: Path) -> list[str]:
+    """fzf options of the info and print keys.
+
+    preview (`mode`): the info key shows or hides the info beside the list,
+    and while it is shown esc and q (unless other actions use them) hide it
+    instead of quitting and typing a q. fullscreen: the info key shows it on
+    the whole screen until the key, esc or q. The print key ends fzf with the
+    info printed (see PRINT_MARK).
+    """
+    command = shlex.join(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "_preview",
+            "--color",
+            "always" if colors_on() else "never",
+            "--log-level",
+            "error",
+            "--registry",
+            str(registry),
+        ]
+    )
+    show = f"printf '%s\\n' {PRINT_MARK}; {command} {{1}}"
+    options = [
+        # The commands below are written for sh, whatever $SHELL is
+        "--with-shell=sh -c",
+        f"--preview={command} {{1}}",
+        "--preview-window=right,50%,hidden,wrap",
+        f"--bind={keys['print']}:become({show})",
+    ]
+    key = keys["info"]
+    if mode == "fullscreen":
+        wait = shlex.quote(f"--wait={key}")
+        return [*options, f"--bind={key}:execute({command} {wait} {{1}})"]
+    options.append(f"--bind={key}:toggle-preview")
+    for other, otherwise in (("esc", "abort"), ("q", "put(q)")):
+        if other not in keys.values():
+            # fzf sets the variable only while the preview is shown
+            choice = (
+                '[ -n "$FZF_PREVIEW_LINES" ] && echo hide-preview '
+                f"|| echo '{otherwise}'"
+            )
+            options.append(f"--bind={other}:transform:{choice}")
+    return options
+
+
 def run_fzf(
-    sessions: dict[str, dict[str, str]], query: str, view: View, mode: PickerMode
+    path: Path,
+    sessions: dict[str, dict[str, str]],
+    query: str,
+    view: View,
+    mode: PickerMode,
 ) -> tuple[str, str, list[str]]:
     """Show the picker; return (query, action, chosen session IDs).
 
-    The action is a PICKER_KEYS action or "" (Enter). Several sessions can be
+    The action is a PICKER_KEYS action or "" (Enter); the info and print
+    keys are handled by fzf (see info_options). Several sessions can be
     selected for removal; the other actions take the one under the cursor,
     so they clear the selection first. Enter does too, except when the
     picker chooses sessions to remove.
@@ -1475,7 +1575,10 @@ def run_fzf(
     width = max(len(columns), len(ANSI_ESCAPE.sub("", table)))
     actions = mode.actions()
     accept = "accept" if purpose == "remove" else "clear-multi+accept"
-    printed = (*(a for a in actions if a not in ("remove", "purge")), *VIEW_ACTIONS)
+    printed = (
+        *(a for a in actions if a not in ("remove", "purge", "info", "print")),
+        *VIEW_ACTIONS,
+    )
     command = [
         fzf,
         # Header text without a color of its own in the terminal's default
@@ -1498,6 +1601,7 @@ def run_fzf(
         f"--expect={keys['remove']},{keys['purge']}",
         f"--bind=enter:{accept},ctrl-y:{accept}",
         *(f"--bind={keys[a]}:clear-multi+print({a})+accept" for a in printed),
+        *info_options(keys, view.info_mode, path),
         f"--header={picker_header(view, mode, columns, width, unicode)}",
         f"--query={query}",
     ]
@@ -1511,6 +1615,9 @@ def run_fzf(
         ),
         stdout=subprocess.PIPE,
     )
+    if result.stdout.startswith(f"{PRINT_MARK}\n"):
+        echo(result.stdout.removeprefix(f"{PRINT_MARK}\n"), sys.stdout, end="")
+        raise Printed
     if result.returncode == FZF_CANCELLED:
         raise KeyboardInterrupt
     # Output: query, the --expect key (or ""), print() text, selected lines
@@ -1652,8 +1759,8 @@ def pick_session(
     """Run the picker until sessions are chosen; actions on sessions and view
     toggles reopen it. `only` limits it to these sessions.
 
-    Return (action, session IDs, sessions shown), where the action is "info",
-    "fork" or "" (Enter).
+    Return (action, session IDs, sessions shown), where the action is "fork"
+    or "" (Enter).
     """
     action = ""
     while True:
@@ -1663,7 +1770,7 @@ def pick_session(
         # An empty list is fine after a view change: it can be changed back
         if not sessions and action not in VIEW_ACTIONS:
             raise AppError("No sessions left")
-        query, action, chosen = run_fzf(sessions, query, view, mode)
+        query, action, chosen = run_fzf(path, sessions, query, view, mode)
         if action in VIEW_ACTIONS:
             view = next_view(view, action)
         elif action == "remove":
@@ -2302,6 +2409,7 @@ def view_of(args: argparse.Namespace, config: dict[str, str]) -> View:
         dates=choice(args.date, ENV_DATE, config, DATE_COLUMNS),
         sort=choice(args.sort, ENV_SORT, config, SORT_KEYS),
         reverse=args.reverse or truthy(resolve(None, ENV_REVERSE, config)),
+        info_mode=choice(args.info_mode, ENV_INFO_MODE, config, INFO_MODES),
     )
 
 
@@ -2367,9 +2475,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
     while True:
         session_id = chosen[0]
         entry = sessions[session_id]
-        if action == "info":
-            print_details(session_id, entry)
-            return 0
         if action == "fork":
             # The source may be open: a fork leaves it alone
             name = ask_fork_name(session_id, entry)
@@ -2587,14 +2692,11 @@ def remove_entries(path: Path, session_ids: Sequence[str]) -> None:
 def cmd_fork(args: argparse.Namespace) -> int:
     config = settings(args)
     path = registry_path(args, config)
-    action, chosen, sessions = choose_sessions(
+    _, chosen, sessions = choose_sessions(
         path, config, args.session, view_of(args, config), "fork"
     )
     session_id = chosen[0]
     entry = sessions[session_id]
-    if action == "info":
-        print_details(session_id, entry)
-        return 0
     name = args.new_name
     if name is None:
         if can_pick():
@@ -2605,6 +2707,73 @@ def cmd_fork(args: argparse.Namespace) -> int:
         else:
             name = f"{entry['name']}{FORK_SUFFIX}" if entry.get("name") else ""
     return fork_session(args, config, session_id, entry, name.strip())
+
+
+def key_char(key: str) -> str:
+    """The character an fzf key name such as ctrl-o or ? sends; "" for the
+    other keys (alt and function keys send escape sequences)."""
+    match = re.fullmatch(r"ctrl-([a-z])", key)
+    if match:
+        return chr(ord(match.group(1)) & 0x1F)
+    return key if len(key) == 1 else ""
+
+
+def wait_to_close(key: str) -> None:
+    """Wait for `key`, esc or q on the terminal; at once without one.
+
+    Any escape sequence (an arrow or alt key) counts as esc, and ctrl-c
+    closes too: ISIG is turned off, so that it does not interrupt fzf and
+    the script, and IEXTEN, so that ctrl-o and ctrl-v reach the script.
+    """
+    fd = sys.stdin.fileno()
+    if not os.isatty(fd):
+        return
+    closing = {"\x1b", "\x03", "q", "Q", key_char(key)} - {""}
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        mode = termios.tcgetattr(fd)
+        mode[3] &= ~(termios.IEXTEN | termios.ISIG)
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        while True:
+            char = os.read(fd, 1).decode(errors="replace")
+            if char == "\x1b":
+                while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
+                    os.read(fd, 16)
+            if not char or char in closing:
+                return
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    """The picker's info pane: `info` of a session given by its full ID,
+    whether it is registered, open, removed or unnamed."""
+    path = registry_path(args, settings(args))
+    session_id = args.session_id
+    if not session_id:  # no row under the cursor
+        return 0
+    registry = load_registry(path)
+    entry = dict(registry.sessions.get(session_id) or {})
+    live = live_sessions().get(session_id)
+    if live:
+        entry = {**entry, **live, "name": live["name"] or entry.get("name", "")}
+    if session_id in registry.hidden:
+        entry["hidden"] = "1"
+    transcript = find_transcript(session_id, entry)
+    if not entry:
+        if transcript is None:
+            raise AppError(f"Session not found: {session_id}")
+        summary = read_transcript(transcript)
+        entry = {"name": summary.title or "", "cwd": summary.cwd or ""}
+        entry["transcript"] = str(transcript)
+    print_details(session_id, entry)
+    if args.wait:
+        back = paint(f"{args.wait}, esc, q: back to the list", COLOR_DIM)
+        echo(f"\n{back}", sys.stdout, end="")
+        wait_to_close(args.wait)
+        echo(stream=sys.stdout)
+    return 0
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -2620,14 +2789,11 @@ def cmd_info(args: argparse.Namespace) -> int:
 def cmd_rename(args: argparse.Namespace) -> int:
     config = settings(args)
     path = registry_path(args, config)
-    action, chosen, sessions = choose_sessions(
+    _, chosen, sessions = choose_sessions(
         path, config, args.old, view_of(args, config), "rename"
     )
     session_id = chosen[0]
     entry = sessions[session_id]
-    if action == "info":
-        print_details(session_id, entry)
-        return 0
     shared = rename_entry(path, session_id, entry, args.new)
     renamed = paint(args.new, COLOR_YELLOW_BOLD)
     done(
@@ -2645,10 +2811,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
     chosen: list[str] = []
     sessions: dict[str, dict[str, str]] = {}
     for query in args.names:
-        action, ids, shown = choose_sessions(path, config, query, view, "remove")
-        if action == "info":
-            print_details(ids[0], shown[ids[0]])
-            return 0
+        _, ids, shown = choose_sessions(path, config, query, view, "remove")
         chosen += ids
         sessions.update(shown)
     chosen = list(dict.fromkeys(chosen))
@@ -2692,6 +2855,7 @@ _claude-session() {
     '(-d --date)'{-d+,--date=}'[date columns]:date columns:(active created both)'
     '(-s --sort)'{-s+,--sort=}'[sort key]:sort key:(active created name path status)'
     '(-R --reverse)'{-R,--reverse}'[reverse the sort order]'
+    '(-i --info-mode)'{-i+,--info-mode=}'[info key display]:mode:(preview fullscreen)'
   )
   common=(
     '(- *)'{-h,--help}'[show help and exit]'
@@ -2785,6 +2949,7 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 
 COMMANDS = {
+    "_preview": cmd_preview,
     "completion": cmd_completion,
     "fork": cmd_fork,
     "hook": cmd_hook,
@@ -2840,11 +3005,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv.insert(command, "manage")
 
     # `version` and `help` as the command win over everything else
-    if argv[command] == "version":
-        print(f"{PROG_NAME} {__version__}")
-        return 0
-    if argv[command] == "help":
-        parser.print_help()
+    if argv[command] in ("version", "help"):
+        if argv[command] == "version":
+            print(f"{PROG_NAME} {__version__}")
+        else:
+            parser.print_help()
         return 0
 
     try:
@@ -2877,6 +3042,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AppError as exc:
         report(str(exc))
         return 1
+    except Printed:
+        return 0
     except KeyboardInterrupt:
         echo()
         return 130
