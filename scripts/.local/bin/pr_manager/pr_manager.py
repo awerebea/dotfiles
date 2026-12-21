@@ -28,6 +28,7 @@ import html
 import json
 import locale
 import logging
+import math
 import os
 import re
 import select
@@ -46,7 +47,7 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -147,7 +148,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "4.1.0"
+__version__ = "4.2.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -424,6 +425,7 @@ KEY_ACTIONS = (
     KeyAction("quick", "alt-u", "quick update", "list"),
     KeyAction("full", "alt-U", "full update", "list"),
     KeyAction("stats", "alt-i", "stats", "list"),
+    KeyAction("settings", "alt-c", "settings", "list"),
     KeyAction("save_view", "alt-S", "save view on exit", "list"),
     KeyAction("sort", "alt-s", "sort", "view"),
     KeyAction("reverse", "alt-r", "reverse", "view"),
@@ -2787,6 +2789,46 @@ def merge_one(
     return "merged", asking
 
 
+WAIT_HINT = "Enter: go on now; Ctrl-C: stop"
+
+
+def wait_between_merges(seconds: int) -> None:
+    """
+    Wait `seconds` before the next merge. With a terminal, a countdown is
+    shown (on one line when standard output is a terminal too) and Enter
+    ends the wait early; Ctrl-C interrupts as usual.
+    """
+    if not sys.stdin.isatty():
+        print(f"{stamp()} Waiting {seconds}s before the next one")
+        time.sleep(seconds)
+        return
+    live = sys.stdout.isatty()
+    hint = paint(WAIT_HINT, COLOR_DIM)
+    if not live:
+        print(f"{stamp()} Waiting {seconds}s before the next one ({WAIT_HINT})")
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    deadline = time.monotonic() + seconds
+    try:
+        tty.setcbreak(fd)
+        while (left := deadline - time.monotonic()) > 0:
+            if live:
+                text = f"{stamp()} Waiting {math.ceil(left)}s before the next one"
+                print(f"\r\033[K{text}  {hint}", end="", flush=True)
+            if select.select([fd], [], [], min(left, 1.0))[0]:
+                key = os.read(fd, 16)
+                if key[:1] in (b"\r", b"\n"):
+                    if live:
+                        print(f"\r\033[K{stamp()} Wait skipped", end="")
+                    else:
+                        print(f"{stamp()} Wait skipped")
+                    break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        if live:
+            print(flush=True)
+
+
 def merge_rows(
     ctx: Context, args: argparse.Namespace, rows: Sequence[Row], asking: bool
 ) -> list[str]:
@@ -2815,8 +2857,7 @@ def merge_rows(
             if outcome == "merged":
                 merged.append(row.pr["url"])
                 if index < len(rows) and args.delay:
-                    print(f"{stamp()} Waiting {args.delay}s before the next one")
-                    time.sleep(args.delay)
+                    wait_between_merges(args.delay)
     finally:
         save_cache(ctx.cache_file, ctx.cache)
     elapsed = int(time.monotonic() - started)
@@ -2892,6 +2933,14 @@ VIEW_FILTERS = {
     "exclude_title": "exclude-title",
 }
 HINT_GROUPS = {"pr": "PR", "list": "List", "view": "View"}
+# The settings the settings key changes for the rest of a manage session (the
+# dest of each, its name there and its smallest value for numbers)
+SESSION_SETTINGS = {
+    "delay": ("delay", 0),
+    "no_input": ("no-input", 0),
+    "workers": ("workers", 1),
+    "log_level": ("log-level", 0),
+}
 PREVIEW_BODY_LINES = 60
 PREVIEW_FILES = 100
 CLIPBOARDS = (
@@ -3218,11 +3267,12 @@ def render_picker(
     unicode: bool,
     message: str = "",
     save_view: bool = False,
+    settings: dict[str, Any] | None = None,
 ) -> tuple[list[str], str]:
     """
     The picker lines (`repo#number<TAB>url<TAB>table row`; fzf shows the
-    third field) and the header: the view, its regex filters, a message, the
-    key hints and the table header.
+    third field) and the header: the view, its regex filters, the settings
+    changed for the session, a message, the key hints and the table header.
     """
     login = str(ctx.cache.get("login") or "")
     hidden, _ = fixed_columns(
@@ -3238,6 +3288,13 @@ def render_picker(
         f"{view.describe(login, unicode)}  {paint(count, COLOR_DIM)}",
         *view.filter_lines(width),
     ]
+    if settings:
+        pairs = "  ".join(
+            paint_pair(SESSION_SETTINGS[dest][0], setting_text(value))
+            for dest, value in settings.items()
+            if dest in SESSION_SETTINGS
+        )
+        header.append(f"{paint('Session:', COLOR_BLUE_BOLD)} {pairs}")
     if message:
         header.append(message)
     header += hint_lines(keys, save_view)
@@ -3274,6 +3331,8 @@ class Session:
     unicode: bool
     message: str = ""
     save_view: bool = False  # on exit; the save view key switches it
+    # SESSION_SETTINGS changed with the settings key: dest -> value
+    settings: dict[str, Any] = field(default_factory=dict)
 
     @property
     def rows_file(self) -> Path:
@@ -3294,6 +3353,7 @@ class Session:
             "unicode": self.unicode,
             "message": self.message,
             "save_view": self.save_view,
+            "settings": self.settings,
         }
         (self.path / "session.json").write_text(json.dumps(data), encoding="utf-8")
 
@@ -3311,6 +3371,7 @@ class Session:
             bool(data["unicode"]),
             str(data.get("message") or ""),
             bool(data.get("save_view")),
+            dict(data.get("settings") or {}),
         )
 
     def forget_previews(self, keys: Sequence[str]) -> None:
@@ -3358,6 +3419,7 @@ def write_picker(
         session.unicode,
         message,
         session.save_view,
+        session.settings,
     )
     session.rows_file.write_text("".join(f"{line}\n" for line in lines), "utf-8")
     session.header_file.write_text(header, "utf-8")
@@ -3544,6 +3606,7 @@ def fzf_command(
         "full": f"{fzf_action('execute', f'{helper} update full')}+{show}",
         "pick_author": f"{fzf_action('execute', f'{helper} pick-author')}+{show}",
         "filters": f"{fzf_action('execute', f'{helper} filters')}+{show}",
+        "settings": f"{fzf_action('execute', f'{helper} settings')}+{show}",
         "stats": fzf_action("execute", f"{helper} stats"),
     }
     for name in ("sort", "reverse", "state", "status", "mergeable", "ready", "author"):
@@ -3770,6 +3833,11 @@ def helper_args(session: Session) -> argparse.Namespace:
     config_file, explicit = config_path(args.config)
     args.config_values = load_config(config_file, explicit, quiet=True)
     resolve_settings(args, args.config_values)
+    # What the session started with, then what the settings key changed
+    args.started = {dest: getattr(args, dest) for dest in SESSION_SETTINGS}
+    for dest, value in session.settings.items():
+        if dest in SESSION_SETTINGS:
+            setattr(args, dest, value)
     args.argv = session.argv
     COLOR.stdout = COLOR.stderr = session.color
     configure_logging(args.log_level)
@@ -4214,6 +4282,117 @@ def act_filters(session: Session) -> None:
         session.message = "" if value else f"{label} cleared"
 
 
+def setting_text(value: Any) -> str:
+    """A session setting as the settings window and the header show it."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return str(value)
+
+
+def setting_origins(args: argparse.Namespace) -> dict[str, str]:
+    """Where the starting value of each SESSION_SETTINGS comes from."""
+    config_file, explicit = config_path(args.config)
+    lines: dict[str, int] = {}
+    config = load_config(config_file, explicit, quiet=True, lines=lines)
+    origins = {}
+    for setting in SETTINGS:
+        if setting.dest not in SESSION_SETTINGS:
+            continue
+        if setting.dest in args.given:
+            origins[setting.dest] = "command line"
+        else:
+            unset = argparse.Namespace(**{setting.dest: None})
+            origins[setting.dest] = setting_source(
+                setting, unset, config, lines, config_file.name
+            )[1]
+    return origins
+
+
+def change_setting(session: Session, args: argparse.Namespace, dest: str) -> None:
+    """Change one session setting: switch a switch, cycle a choice, or ask
+    for a number (empty: back to the starting value)."""
+    setting = next(s for s in SETTINGS if s.dest == dest)
+    label, lowest = SESSION_SETTINGS[dest]
+    current = session.settings.get(dest, args.started[dest])
+    value: Any
+    if setting.kind == "bool":
+        value = not current
+    elif setting.kind == "choice":
+        value = setting.choices[
+            (setting.choices.index(current) + 1) % len(setting.choices)
+        ]
+    else:
+        code, output = run_fzf_prompt(
+            [
+                "--print-query",
+                f"--prompt={label} (now {current})> ",
+                (
+                    f"--header=Enter: set (a number, at least {lowest}; empty: back "
+                    f"to {args.started[dest]}); Esc: cancel"
+                ),
+            ],
+            [],
+        )
+        if code == FZF_CANCELLED:
+            return
+        text = output[0].strip()
+        if not text:
+            value = args.started[dest]
+        elif not text.isdigit() or int(text) < lowest:
+            print(f"Invalid {label}: '{text}' (a number, at least {lowest})")
+            wait_for_key()
+            return
+        else:
+            value = int(text)
+    if value == args.started[dest]:
+        session.settings.pop(dest, None)
+    else:
+        session.settings[dest] = value
+    session.message = f"{label} {setting_text(value)} for this session"
+
+
+def act_settings(session: Session, args: argparse.Namespace) -> None:
+    """Change SESSION_SETTINGS for the rest of the session, one at a time,
+    until Esc. They are never saved."""
+    origins = setting_origins(args)
+    width = max(len(label) for label, _ in SESSION_SETTINGS.values())
+    while True:
+        rows = []
+        for dest, (label, _) in SESSION_SETTINGS.items():
+            started = setting_text(args.started[dest])
+            if dest in session.settings:
+                value = setting_text(session.settings[dest])
+                note = f"this session; started as {started} from {origins[dest]}"
+            else:
+                value, note = started, origins[dest]
+            rows.append((dest, label, value, note))
+        values = max(len(value) for _, _, value, _ in rows)
+        lines = [
+            f"{dest}\t{label:<{width}}  "
+            + paint(
+                f"{value:<{values}}",
+                COLOR_YELLOW_BOLD if dest in session.settings else "",
+            )
+            + f"  {paint(note, COLOR_DIM)}"
+            for dest, label, value, note in rows
+        ]
+        code, output = run_fzf_prompt(
+            [
+                "--delimiter=\t",
+                "--with-nth=2..",
+                "--prompt=Setting> ",
+                (
+                    "--header=For this session only. Enter: switch, cycle or type "
+                    "a number; Esc: done"
+                ),
+            ],
+            lines,
+        )
+        if code != 0 or not output[0]:
+            return
+        change_setting(session, args, output[0].split("\t", 1)[0])
+
+
 PREVIEW_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
@@ -4389,7 +4568,7 @@ def manage_helper(argv: Sequence[str]) -> int:
     `_manage DIR ACTION [ARG...]`, what the picker runs: show (write the
     view and answer with the fzf actions that show it), view NAME, save-view
     (switch saving it on exit), preview KEY, print KEY (in fzf's place),
-    print-action KEY, open URL..., pick-author, filters, stats, update quick|full, and the
+    print-action KEY, open URL..., pick-author, filters, settings, stats, update quick|full, and the
     actions on repo#number keys (ITEM_ACTIONS).
     """
     if len(argv) < 2:
@@ -4435,6 +4614,8 @@ def manage_helper(argv: Sequence[str]) -> int:
             act_pick_author(session, open_context(args, "offline"))
         elif action == "filters":
             act_filters(session)
+        elif action == "settings":
+            act_settings(session, args)
         elif action == "stats":
             collect = resume_command(everything_args(args), PR_STATES)
             cache = open_context(args, "offline").cache

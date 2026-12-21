@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1698,6 +1699,40 @@ class Picker:
         return shlex.split(helper)[3]
 
 
+class WaitTests(unittest.TestCase):
+    def test_without_a_terminal_the_wait_is_a_sleep(self) -> None:
+        out = io.StringIO()
+        with (
+            mock.patch.object(pm.sys, "stdin", io.StringIO()),
+            contextlib.redirect_stdout(out),
+            mock.patch.object(pm.time, "sleep") as sleep,
+        ):
+            pm.wait_between_merges(30)
+        sleep.assert_called_once_with(30)
+        self.assertIn("Waiting 30s before the next one", out.getvalue())
+
+    def test_enter_ends_the_wait(self) -> None:
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        # Enter once the wait reads the terminal (cbreak drops earlier input)
+        timer = threading.Timer(0.5, os.write, (master, b"\r"))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with open(slave, encoding="utf-8", closefd=True) as stdin:
+            out = io.StringIO()
+            started = pm.time.monotonic()
+            with (
+                mock.patch.object(pm.sys, "stdin", stdin),
+                contextlib.redirect_stdout(out),
+            ):
+                pm.wait_between_merges(120)
+        self.assertLess(pm.time.monotonic() - started, 5)
+        self.assertIn(
+            "Waiting 120s before the next one (Enter: go on now", out.getvalue()
+        )
+        self.assertIn("Wait skipped", out.getvalue())
+
+
 class ManageTests(IsolatedTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -1933,6 +1968,88 @@ class ManageTests(IsolatedTestCase):
             )
         self.assertIn("Merged 2 of 2", picker.headers[0])
         sleep.assert_called_once_with(9)
+
+    def settings_session(
+        self, *argv: str, answers: list[str], then: tuple[tuple[str, ...], ...] = ()
+    ) -> tuple[Picker, list[list[str]]]:
+        """Run the settings key with the window answering `answers` in turn
+        (a setting name picks its row, other text is typed, "<empty>" is
+        an empty answer and "" is Esc), then
+        the actions `then`; returns the picker and the rows each window
+        showed."""
+        shown: list[list[str]] = []
+        left = list(answers)
+
+        def window(options: list[str], lines: list[str]) -> tuple[int, list[str]]:
+            shown.append(list(lines))
+            answer = left.pop(0)
+            if not answer:
+                return pm.FZF_CANCELLED, [""]
+            if answer == "<empty>":
+                return 0, [""]
+            row = next((line for line in lines if line.startswith(f"{answer}\t")), None)
+            return 0, [row or answer]
+
+        with mock.patch.object(pm, "run_fzf_prompt", side_effect=window):
+            _, _, _, picker = self.manage(*argv, actions=(("settings",), *then))
+        self.assertEqual(left, [])
+        return picker, shown
+
+    def test_settings_change_for_the_session_only(self) -> None:
+        with mock.patch.object(pm.time, "sleep") as sleep:
+            picker, shown = self.settings_session(
+                "-A",
+                "-d",
+                "120",
+                answers=["delay", "5", "no_input", "log_level", ""],
+                then=(("merge", "api#1", "web#3"),),
+            )
+        # where each value comes from, then what changed
+        first = shown[0]
+        self.assertRegex(first[0], r"^delay\tdelay +120 +command line$")
+        self.assertRegex(first[1], r"^no_input\tno-input +off +default$")
+        self.assertRegex(first[2], r"^workers\tworkers +20 +default$")
+        last = shown[-1]
+        self.assertIn("this session; started as 120 from command line", last[0])
+        self.assertIn("this session; started as off from default", last[1])
+        self.assertIn("this session; started as warning from default", last[3])
+        header = picker.headers[0]
+        self.assertIn("Session: delay=5  no-input=on  log-level=info", header)
+        self.assertIn("alt-c settings", self.option(picker, "header"))
+        # the merge uses them: no questions, 5 seconds apart
+        self.assertIn("Merged 2 of 2", picker.headers[1])
+        sleep.assert_called_once_with(5)
+        # nothing is saved: a new session starts from the usual values
+        _, _, _, picker = self.manage()
+        self.assertNotIn("Session:", self.option(picker, "header"))
+
+    def test_settings_go_back_to_the_starting_value(self) -> None:
+        os.environ["PR_MANAGER_DELAY"] = "60"
+        picker, shown = self.settings_session(
+            answers=[
+                "delay",
+                "7",
+                "delay",
+                "<empty>",
+                "workers",
+                "1",
+                "workers",
+                "20",
+                "",
+            ]
+        )
+        self.assertRegex(shown[0][0], r"delay +60 +environment$")
+        self.assertRegex(shown[-1][0], r"delay +60 +environment$")
+        self.assertRegex(shown[-1][2], r"workers +20 +default$")
+        self.assertNotIn("Session:", picker.headers[0])
+
+    def test_settings_refuse_bad_numbers(self) -> None:
+        picker, shown = self.settings_session(
+            answers=["workers", "0", "delay", "-1", "delay", "soon", ""]
+        )
+        self.assertEqual(self.waits, 3)  # each error is shown until a key
+        self.assertNotIn("Session:", picker.headers[0])
+        self.assertRegex(shown[-1][2], r"workers +20 +default$")
 
     def test_merge_ready_shown_counts_what_is_not_ready(self) -> None:
         _, _, _, picker = self.manage(
