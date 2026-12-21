@@ -51,7 +51,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.18.0"
+__version__ = "0.18.1"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -60,6 +60,18 @@ PROG = Path(sys.argv[0]).name
 # Short options that take a value. Used to enforce GNU rules that argparse does
 # not: `-c=x` is rejected instead of silently meaning `-c x`.
 SHORT_VALUE_OPTS = "crbdsiCL"
+# Their long forms, and the other long options that take a value
+LONG_VALUE_OPTS = {
+    "--config",
+    "--registry",
+    "--claude-bin",
+    "--date",
+    "--sort",
+    "--info-mode",
+    "--color",
+    "--log-level",
+    "--wait",
+}
 # Settings: environment variable names double as config file keys
 ENV_CONFIG = "CLAUDE_SESSION_CONFIG"
 ENV_REGISTRY = "CLAUDE_SESSION_REGISTRY"
@@ -2982,16 +2994,24 @@ def log_settings(args: argparse.Namespace) -> None:
 
 
 def command_index(argv: Sequence[str]) -> int | None:
-    """Where the command is, after the options that may come before it."""
+    """Where the command is: the first argument that is neither an option
+    nor an option's value; None when there is none before '--'."""
     value = False
     for index, arg in enumerate(argv):
         if value:
             value = False
-        elif arg in ("-C", "--color", "-L", "--log-level"):
-            value = True
         elif arg == "--":
             return None
-        elif not arg.startswith("-"):
+        elif arg.startswith("--"):
+            value = arg in LONG_VALUE_OPTS
+        elif arg.startswith("-") and arg != "-":
+            # Squashed short options: one that takes a value ends them
+            chars = arg[1:]
+            for i, char in enumerate(chars):
+                if char in SHORT_VALUE_OPTS:
+                    value = not chars[i + 1 :]
+                    break
+        else:
             return index
     return None
 
@@ -3001,8 +3021,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     command = command_index(argv)
     if command is None:
-        command = argv.index("--") if "--" in argv else len(argv)
-        argv.insert(command, "manage")
+        # Without a command, all options are manage's, except for the help
+        # and the version of the program itself (parse_args exits)
+        options = argv[: argv.index("--")] if "--" in argv else argv
+        if {"-h", "--help", "--version"} & set(options):
+            parser.parse_args(options)
+        argv.insert(0, "manage")
+        command = 0
 
     # `version` and `help` as the command win over everything else
     if argv[command] in ("version", "help"):

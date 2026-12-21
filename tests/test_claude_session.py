@@ -333,6 +333,39 @@ class TestCli(Base):
             self.assertEqual(r.returncode, 1, (argv, r.stderr))
             self.assertIn("NAME is required", r.stderr)
 
+    def test_manage_options_without_command(self) -> None:
+        self.three_sessions()
+        for argv in (
+            ["-i", "fullscreen"],
+            ["-ai", "fullscreen"],
+            ["-aifullscreen"],
+            ["--info-mode", "fullscreen"],
+            ["--info-mode=fullscreen"],
+            ["-C", "never", "-a", "-i", "fullscreen"],
+            ["-r", str(self.registry), "-i", "fullscreen", "--", "--model", "x"],
+        ):
+            (self.fake_dir / "fzf.count").unlink(missing_ok=True)
+            code, _, screen = self.run_tty(*argv)
+            self.assertEqual(code, 130, (argv, screen))  # the picker, cancelled
+            self.assertIn("Manage Claude Sessions", self.fzf_header(), argv)
+            self.assertTrue(
+                any("--wait=ctrl-o" in arg for arg in self.fzf_args()), argv
+            )
+        # A value that looks like a command is still a value
+        r = self.run_py("-s", "name")
+        self.assertEqual(r.returncode, 1, r.stderr)  # not a usage error
+        self.assertIn("NAME is required", r.stderr)
+        # Before a command, only the program's own options
+        self.assertIn("[alpha]", self.ok("-C", "never", "list"))
+        self.assertEqual(self.run_py("-s", "name", "list").returncode, 2)
+
+    def test_program_help_without_command(self) -> None:
+        for argv in (["-h"], ["-a", "--help"], ["-v", "-h"]):
+            out = self.ok(*argv)
+            self.assertIn("COMMAND", out, argv)
+            self.assertNotIn("--info-mode", out, argv)
+        self.assertEqual(self.ok("-a", "--version"), f"claude-session {VERSION}\n")
+
     @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
     def test_zsh_completion_parses(self) -> None:
         script = self.root / "_claude-session"
