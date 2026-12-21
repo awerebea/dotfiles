@@ -869,9 +869,12 @@ it until it is renamed, and its transcript stays where it is, so `claude
 --resume` still finds it.
 
 `remove -P` (`ctrl-alt-d`) deletes the transcript, the folder beside it (tool
-results, `custom-title.json`), `~/.claude/file-history/<id>` and
-`~/.claude/session-env/<id>`, after listing them with their sizes and asking
-once, default no. An open session is closed first (SIGTERM, then SIGKILL), and
+results, `custom-title.json`), `~/.claude/file-history/<id>`,
+`~/.claude/session-env/<id>` and the session's temporary folder
+(`/tmp/claude-<uid>/<project>/<id>`, background task output; under
+`CLAUDE_CODE_TMPDIR` when that is set), after listing them with their sizes and
+asking once, default no. Scratchpads (`/tmp/claude-<uid>/s/<number>`) are kept:
+nothing tells which session one belongs to, and a reboot clears them. An open session is closed first (SIGTERM, then SIGKILL), and
 a session never deletes the one it runs in. The shared prompt history,
 `~/.claude/history.jsonl`, is left alone: open sessions append to it.
 

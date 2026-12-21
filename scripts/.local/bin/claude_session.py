@@ -51,7 +51,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -2016,12 +2016,36 @@ def terminate(pid: int) -> bool:
     return not pid_alive(pid)
 
 
+def temp_root() -> Path:
+    """Claude Code's own folder for temporary files: claude-<uid> in
+    CLAUDE_CODE_TMPDIR, or in /tmp."""
+    base = Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp")
+    return base / f"claude-{os.getuid()}"
+
+
+def temp_folders(session_id: str) -> list[Path]:
+    """A session's temporary folders, such as its background task output:
+    <temp root>/<project>/<session ID>, the project named after its path
+    (so starting with "-"). Never a link, nor anything else below the root.
+    """
+    root = temp_root()
+    return [
+        folder
+        for folder in root.glob(f"-*/{session_id}")
+        if folder.is_dir()
+        and not folder.is_symlink()
+        and not folder.parent.is_symlink()
+    ]
+
+
 def session_files(session_id: str, entry: dict[str, str]) -> list[Path]:
     """What Claude Code keeps for a session: the transcript, the folder next
-    to it (tool results, custom-title.json), file history and session env.
+    to it (tool results, custom-title.json), file history, session env and
+    its temporary folders (see temp_folders).
 
     The shared prompt history (history.jsonl) is left alone: open sessions
-    append to it.
+    append to it. So are the scratchpads (<temp root>/s/<number>): nothing
+    tells which session one belongs to, and a reboot clears them.
     """
     if not SESSION_ID_PATTERN.fullmatch(session_id):
         raise AppError(f"Refusing to delete data of odd session ID {session_id!r}")
@@ -2033,6 +2057,7 @@ def session_files(session_id: str, entry: dict[str, str]) -> list[Path]:
     projects = (CLAUDE_DIR / "projects").resolve()
     if transcript and transcript.resolve().is_relative_to(projects):
         paths[:0] = [transcript, transcript.with_suffix("")]
+    paths += temp_folders(session_id)
     return [p for p in paths if p.exists() or p.is_symlink()]
 
 
@@ -2085,6 +2110,8 @@ def show_purge_plan(
             echo(f"    {display_path(str(file))} {paint(f'({size}B)', COLOR_DIM)}")
         if not files[session_id]:
             dim("    no files found; only the registry entry")
+    scratchpads = display_path(str(temp_root() / "s"))
+    dim(f"Scratchpads ({scratchpads}) are kept: a reboot clears them")
 
 
 def purge_one(

@@ -80,6 +80,7 @@ class Base(unittest.TestCase):
             path.write_text(body)
             path.chmod(0o755)
         self.registry = self.claude_dir / "session-registry.json"
+        self.temp_root = self.home / "tmp" / f"claude-{os.getuid()}"
         self.config = self.home / ".config" / "claude-session" / "claude-session.conf"
         # Nothing is inherited: no CLAUDE_*, NO_COLOR or TMUX of the caller
         self.env = {
@@ -88,6 +89,8 @@ class Base(unittest.TestCase):
             "LC_ALL": UTF8,
             "TERM": "xterm-256color",
             "FAKE_DIR": str(self.fake_dir),
+            # Claude Code's temporary files, which purge deletes some of
+            "CLAUDE_CODE_TMPDIR": str(self.home / "tmp"),
         }
 
     def run_py(
@@ -816,6 +819,7 @@ class TestRemove(Base):
             path.with_suffix(""),
             self.claude_dir / "file-history" / ONE,
             self.claude_dir / "session-env" / ONE,
+            self.temp_root / "-work" / ONE,
         ]
         for folder in folders:
             folder.mkdir(parents=True)
@@ -841,6 +845,31 @@ class TestRemove(Base):
         self.assertNotIn(ONE, self.data()["hidden"])
         self.assertEqual(history.read_text(), "kept\n")
         self.assertEqual(len(list(self.projects.glob("*/*.jsonl"))), 2)
+
+    def test_purge_keeps_other_temporary_files(self) -> None:
+        self.three_sessions()
+        self.purge_data()
+        kept = [
+            self.temp_root / "s" / "123456789012" / "scratchpad" / "notes",
+            self.temp_root / "-work" / TWO / "tasks" / "x.output",
+            # Not a project folder, though named like the session
+            self.temp_root / "other" / ONE / "file",
+        ]
+        for path in kept:
+            path.parent.mkdir(parents=True)
+            path.write_text("x")
+        # A link to a session's folder elsewhere is not followed
+        outside = self.root / "outside"
+        (outside / ONE).mkdir(parents=True)
+        (outside / ONE / "file").write_text("x")
+        (self.temp_root / "-linked").symlink_to(outside)
+        r = self.run_py("remove", "-P", "alpha", stdin="y")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Scratchpads (~/tmp/claude-", r.stderr)
+        self.assertFalse((self.temp_root / "-work" / ONE).exists())
+        for path in kept:
+            self.assertTrue(path.exists(), path)
+        self.assertTrue((outside / ONE / "file").exists())
 
     def test_purge_closes_open_session(self) -> None:
         self.three_sessions()
