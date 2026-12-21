@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import dataclasses
 import fcntl
 import json
@@ -33,7 +34,6 @@ import locale
 import logging
 import os
 import re
-import select
 import shlex
 import shutil
 import signal
@@ -51,7 +51,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.18.1"
+__version__ = "0.19.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -70,7 +70,6 @@ LONG_VALUE_OPTS = {
     "--info-mode",
     "--color",
     "--log-level",
-    "--wait",
 }
 # Settings: environment variable names double as config file keys
 ENV_CONFIG = "CLAUDE_SESSION_CONFIG"
@@ -87,6 +86,7 @@ ENV_KEY_DATES = "CLAUDE_SESSION_KEY_DATES"
 ENV_KEY_SORT = "CLAUDE_SESSION_KEY_SORT"
 ENV_KEY_REVERSE = "CLAUDE_SESSION_KEY_REVERSE"
 ENV_KEY_PRINT = "CLAUDE_SESSION_KEY_PRINT"
+ENV_KEY_INFO_MODE = "CLAUDE_SESSION_KEY_INFO_MODE"
 ENV_AI_TITLE = "CLAUDE_SESSION_AI_TITLE"
 ENV_DATE = "CLAUDE_SESSION_DATE"
 ENV_SORT = "CLAUDE_SESSION_SORT"
@@ -108,6 +108,7 @@ CONFIG_KEYS = {
     ENV_KEY_SORT,
     ENV_KEY_REVERSE,
     ENV_KEY_PRINT,
+    ENV_KEY_INFO_MODE,
     ENV_AI_TITLE,
     ENV_DATE,
     ENV_SORT,
@@ -152,6 +153,7 @@ DEFAULT_KEY_DATES = "alt-c"
 DEFAULT_KEY_SORT = "alt-s"
 DEFAULT_KEY_REVERSE = "alt-r"
 DEFAULT_KEY_PRINT = "alt-p"
+DEFAULT_KEY_INFO_MODE = "alt-z"
 # Picker action -> (setting, default key), in the order the header lists them
 PICKER_KEYS = {
     "remove": (ENV_KEY_REMOVE, DEFAULT_KEY_REMOVE),
@@ -159,6 +161,8 @@ PICKER_KEYS = {
     "rename": (ENV_KEY_RENAME, DEFAULT_KEY_RENAME),
     "info": (ENV_KEY_INFO, DEFAULT_KEY_INFO),
     "print": (ENV_KEY_PRINT, DEFAULT_KEY_PRINT),
+    # Hinted only in the label of the info window
+    "info_mode": (ENV_KEY_INFO_MODE, DEFAULT_KEY_INFO_MODE),
     "fork": (ENV_KEY_FORK, DEFAULT_KEY_FORK),
     "scope": (ENV_KEY_ALL, DEFAULT_KEY_ALL),
     "titles": (ENV_KEY_TITLES, DEFAULT_KEY_TITLES),
@@ -170,15 +174,19 @@ PICKER_KEYS = {
 VIEW_ACTIONS = ("scope", "titles", "dates", "sort", "reverse")
 # Values the view keys cycle through, the first one being the default
 SCOPES = ("named", "all", "unnamed")
-# Where the info key shows a session: in fzf's preview window, following the
-# cursor, or on the whole screen until a key; the first one is the default
+# Where the info key shows a session, in fzf's preview window either way:
+# beside the list, or over the whole picker (the prompt and the header
+# hidden); the first one is the default, the info mode key switches
 INFO_MODES = ("preview", "fullscreen")
 # The print key ends fzf with become, which runs the info command in fzf's
 # place; its output starts with this line, so that it is told from what fzf
 # prints itself
 PRINT_MARK = "@@claude-session-print@@"
-# Seconds to wait for the rest of an escape sequence, such as an arrow key
-ESCAPE_DRAIN = 0.05
+# hide-input, for the info over the whole picker (fullscreen)
+FZF_FULLSCREEN_VERSION = (0, 59, 0)
+# The info window beside the list and over the whole picker (fzf allows 99%)
+SIDE_WINDOW = "right,50%,wrap"
+FULLSCREEN_WINDOW = "up,99%,wrap"
 DATE_COLUMNS = ("active", "created", "both")
 SORT_KEYS = ("active", "created", "name", "path", "status")
 SORT_LABELS = {
@@ -352,7 +360,6 @@ def add_output_options(
 def add_preview_command(commands: Any, common: argparse.ArgumentParser) -> None:
     """What the picker's info and print keys run; not listed in the help."""
     preview = commands.add_parser("_preview", parents=[common], allow_abbrev=False)
-    preview.add_argument("--wait", metavar="KEY", help="wait for KEY, esc or q")
     preview.add_argument("session_id", metavar="SESSION_ID")
 
 
@@ -402,9 +409,11 @@ def scope_parser() -> argparse.ArgumentParser:
         "--info-mode",
         choices=INFO_MODES,
         help=(
-            "where the picker's info key shows a session: preview (beside the "
-            "list, following the cursor) or fullscreen (until the key, esc or "
-            f"q) (env: {ENV_INFO_MODE}, default: preview)"
+            "where the picker's info key first shows a session: preview "
+            "(beside the list) or fullscreen (over the whole picker, fzf 0.59 "
+            "or newer); it follows the cursor, the key, esc or q close it, and "
+            f"{DEFAULT_KEY_INFO_MODE} switches the mode while it is shown "
+            f"(env: {ENV_INFO_MODE}, default: preview)"
         ),
     )
     scope.add_argument(
@@ -525,6 +534,8 @@ def build_parser() -> argparse.ArgumentParser:
         f"  {DEFAULT_KEY_INFO:<11} show or hide its info (see -i/--info-mode; "
         "esc and q hide it too)\n"
         f"  {DEFAULT_KEY_PRINT:<11} print its info and quit\n"
+        f"  {DEFAULT_KEY_INFO_MODE:<11} while the info is shown: switch between "
+        "beside the list and fullscreen\n"
         f"  {DEFAULT_KEY_FORK:<11} fork it into a new session, asking for its "
         "name\n"
         f"  {'ctrl-t':<11} select, ctrl-y or enter: accept\n"
@@ -537,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  {DEFAULT_KEY_REVERSE:<11} reverse the sort order\n"
         "Change them with CLAUDE_SESSION_KEY_<ACTION> (env or config), e.g.\n"
         f"{ENV_KEY_PURGE}=ctrl-x; ACTION is REMOVE, PURGE, RENAME, INFO,\n"
-        "PRINT, FORK, ALL, TITLES, DATES, SORT or REVERSE."
+        "PRINT, INFO_MODE, FORK, ALL, TITLES, DATES, SORT or REVERSE."
     )
 
     fork = add_command(
@@ -1457,11 +1468,12 @@ class PickerMode:
     first: frozenset[str] = frozenset()
 
     def actions(self) -> list[str]:
-        """Its keys that act on sessions; forking only where one is resumed."""
+        """Its keys that act on sessions, as hinted in the header; forking
+        only where one is resumed."""
         return [
             action
             for action in PICKER_KEYS
-            if action not in VIEW_ACTIONS
+            if action not in (*VIEW_ACTIONS, "info_mode")
             and (action != "fork" or self.purpose in BROWSE_PURPOSES)
         ]
 
@@ -1514,14 +1526,65 @@ def picker_header(
     )
 
 
-def info_options(keys: dict[str, str], mode: str, registry: Path) -> list[str]:
-    """fzf options of the info and print keys.
+def fzf_action(name: str, argument: str) -> str:
+    """An fzf action with an argument, such as execute(...), using the first
+    pair of delimiters that does not occur in the argument."""
+    for opening, closing in ("()", "[]", "<>", "~~", "!!", "@@", "##", "%%", "^^"):
+        if closing not in argument and opening not in argument:
+            return f"{name}{opening}{argument}{closing}"
+    raise AppError(f"Cannot pass this to fzf: {argument}")
 
-    preview (`mode`): the info key shows or hides the info beside the list,
-    and while it is shown esc and q (unless other actions use them) hide it
-    instead of quitting and typing a q. fullscreen: the info key shows it on
-    the whole screen until the key, esc or q. The print key ends fzf with the
-    info printed (see PRINT_MARK).
+
+@functools.cache
+def fullscreen_ok(fzf: str) -> bool:
+    """Whether fzf can show the info over the whole picker; checked and
+    logged once per run, though the picker reopens."""
+    result = run_command([fzf, "--version"], capture_output=True)
+    found = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", result.stdout.strip())
+    version = tuple(int(part or 0) for part in found.groups()) if found else (0,)
+    if version >= FZF_FULLSCREEN_VERSION:
+        return True
+    wanted = ".".join(map(str, FZF_FULLSCREEN_VERSION))
+    log.info("The fullscreen info needs fzf %s; showing it beside the list", wanted)
+    return False
+
+
+def info_label(
+    closers: Sequence[str],
+    print_key: str,
+    switch: tuple[str, str] | None = None,
+    scroll: bool = True,
+) -> str:
+    """The label of the info window: the keys that close it, switch its
+    mode (`switch`: the key and the mode it switches to), print it and
+    scroll it (`scroll`), colored as the hints of the header."""
+    hints = [("/".join(closers), "close")] if closers else []
+    if switch:
+        hints.append(switch)
+    if print_key:
+        hints.append((print_key, "print & quit"))
+    if scroll:
+        hints.append(("shift-up/down", "scroll"))
+    text = "  ".join(
+        f"{paint(key, COLOR_YELLOW_BOLD)} {paint(label, COLOR_DIM)}"
+        for key, label in hints
+    )
+    return f" {text} "
+
+
+def info_options(keys: dict[str, str], mode: str, registry: Path) -> list[str]:
+    """fzf options of the info, info mode and print keys.
+
+    The info key shows the session under the cursor in fzf's preview window,
+    which follows the cursor: beside the list (preview, `mode`), or over the
+    whole picker with the prompt and the header hidden (fullscreen). The
+    key, esc and q (unless other actions use them) close it, and the info
+    mode key (when in `keys`) switches between the two while it is shown;
+    the info key opens it in the mode used last. The label of the window
+    tells the mode ($FZF_PREVIEW_LABEL): it names the mode the switch key
+    goes to. The print key ends fzf with the info printed (see PRINT_MARK).
+    The transforms tell whether the info is shown from $FZF_PREVIEW_LINES,
+    which fzf sets only while the preview window is open.
     """
     command = shlex.join(
         [
@@ -1536,28 +1599,86 @@ def info_options(keys: dict[str, str], mode: str, registry: Path) -> list[str]:
             str(registry),
         ]
     )
-    show = f"printf '%s\\n' {PRINT_MARK}; {command} {{1}}"
+    switching = "info_mode" in keys
+    flexible = switching or mode == "fullscreen"
+    # esc and q close the info first, unless other actions use them
+    closers = [keys["info"], *(k for k in ("esc", "q") if k not in keys.values())]
+    labels = {
+        shown: info_label(
+            closers,
+            keys["print"],
+            (keys["info_mode"], target) if switching else None,
+            # beside the list the window is too narrow for every hint
+            scroll=shown == "fullscreen",
+        )
+        for shown, target in (("preview", "fullscreen"), ("fullscreen", "beside"))
+    }
+    side = "show-input+show-header"
+    full = "hide-input+hide-header"
+    closing = f"hide-preview+{side}" if flexible else "hide-preview"
+    shown = '[ -n "$FZF_PREVIEW_LINES" ]'
+    in_fullscreen = f'[ "$FZF_PREVIEW_LABEL" = {shlex.quote(labels["fullscreen"])} ]'
+
+    def say(actions: str) -> str:
+        """A shell command that prints fzf actions for transform."""
+        return f"printf '%s\\n' {shlex.quote(actions)}"
+
+    def when_shown(otherwise: str) -> str:
+        """Close the info when it is shown, otherwise `otherwise`."""
+        script = f"if {shown}; then {say(closing)}; else {say(otherwise)}; fi"
+        return fzf_action("transform", script)
+
+    def switch_to(target: str) -> str:
+        window = FULLSCREEN_WINDOW if target == "fullscreen" else SIDE_WINDOW
+        return (
+            f"{fzf_action('change-preview-window', window)}+"
+            f"{fzf_action('change-preview-label', labels[target])}+"
+            f"{full if target == 'fullscreen' else side}"
+        )
+
+    if not flexible:
+        info = "toggle-preview"
+    elif not switching:
+        info = when_shown(f"show-preview+{full}")
+    else:
+        info = fzf_action(
+            "transform",
+            f"if {shown}; then {say(closing)}; elif {in_fullscreen}; then "
+            f"{say(f'show-preview+{full}')}; else {say('show-preview')}; fi",
+        )
+    printing = f"printf '%s\\n' {PRINT_MARK}; {command} {{1}}"
+    start = FULLSCREEN_WINDOW if mode == "fullscreen" else SIDE_WINDOW
     options = [
         # The commands below are written for sh, whatever $SHELL is
         "--with-shell=sh -c",
         f"--preview={command} {{1}}",
-        "--preview-window=right,50%,hidden,wrap",
-        f"--bind={keys['print']}:become({show})",
+        f"--preview-window={start},hidden",
+        f"--preview-label={labels[mode]}",
+        f"--bind={keys['info']}:{info}",
+        f"--bind={keys['print']}:{fzf_action('become', printing)}",
     ]
-    key = keys["info"]
-    if mode == "fullscreen":
-        wait = shlex.quote(f"--wait={key}")
-        return [*options, f"--bind={key}:execute({command} {wait} {{1}})"]
-    options.append(f"--bind={key}:toggle-preview")
-    for other, otherwise in (("esc", "abort"), ("q", "put(q)")):
-        if other not in keys.values():
-            # fzf sets the variable only while the preview is shown
-            choice = (
-                '[ -n "$FZF_PREVIEW_LINES" ] && echo hide-preview '
-                f"|| echo '{otherwise}'"
-            )
-            options.append(f"--bind={other}:transform:{choice}")
+    if switching:
+        switch = fzf_action(
+            "transform",
+            f"if {shown}; then if {in_fullscreen}; then "
+            f"{say(switch_to('preview'))}; else {say(switch_to('fullscreen'))}; "
+            "fi; fi",
+        )
+        options.append(f"--bind={keys['info_mode']}:{switch}")
+    options += [
+        f"--bind={key}:{when_shown(otherwise)}"
+        for key, otherwise in (("esc", "abort"), ("q", "put(q)"))
+        if key in closers
+    ]
     return options
+
+
+def info_setup(fzf: str, keys: dict[str, str], mode: str) -> tuple[dict[str, str], str]:
+    """The keys and the info mode the picker can use: fullscreen and the
+    info mode key need FZF_FULLSCREEN_VERSION (hide-input)."""
+    if fullscreen_ok(fzf):
+        return keys, mode
+    return {k: v for k, v in keys.items() if k != "info_mode"}, "preview"
 
 
 def run_fzf(
@@ -1613,7 +1734,7 @@ def run_fzf(
         f"--expect={keys['remove']},{keys['purge']}",
         f"--bind=enter:{accept},ctrl-y:{accept}",
         *(f"--bind={keys[a]}:clear-multi+print({a})+accept" for a in printed),
-        *info_options(keys, view.info_mode, path),
+        *info_options(*info_setup(fzf, keys, view.info_mode), path),
         f"--header={picker_header(view, mode, columns, width, unicode)}",
         f"--query={query}",
     ]
@@ -2721,43 +2842,6 @@ def cmd_fork(args: argparse.Namespace) -> int:
     return fork_session(args, config, session_id, entry, name.strip())
 
 
-def key_char(key: str) -> str:
-    """The character an fzf key name such as ctrl-o or ? sends; "" for the
-    other keys (alt and function keys send escape sequences)."""
-    match = re.fullmatch(r"ctrl-([a-z])", key)
-    if match:
-        return chr(ord(match.group(1)) & 0x1F)
-    return key if len(key) == 1 else ""
-
-
-def wait_to_close(key: str) -> None:
-    """Wait for `key`, esc or q on the terminal; at once without one.
-
-    Any escape sequence (an arrow or alt key) counts as esc, and ctrl-c
-    closes too: ISIG is turned off, so that it does not interrupt fzf and
-    the script, and IEXTEN, so that ctrl-o and ctrl-v reach the script.
-    """
-    fd = sys.stdin.fileno()
-    if not os.isatty(fd):
-        return
-    closing = {"\x1b", "\x03", "q", "Q", key_char(key)} - {""}
-    saved = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        mode = termios.tcgetattr(fd)
-        mode[3] &= ~(termios.IEXTEN | termios.ISIG)
-        termios.tcsetattr(fd, termios.TCSANOW, mode)
-        while True:
-            char = os.read(fd, 1).decode(errors="replace")
-            if char == "\x1b":
-                while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
-                    os.read(fd, 16)
-            if not char or char in closing:
-                return
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-
-
 def cmd_preview(args: argparse.Namespace) -> int:
     """The picker's info pane: `info` of a session given by its full ID,
     whether it is registered, open, removed or unnamed."""
@@ -2780,11 +2864,6 @@ def cmd_preview(args: argparse.Namespace) -> int:
         entry = {"name": summary.title or "", "cwd": summary.cwd or ""}
         entry["transcript"] = str(transcript)
     print_details(session_id, entry)
-    if args.wait:
-        back = paint(f"{args.wait}, esc, q: back to the list", COLOR_DIM)
-        echo(f"\n{back}", sys.stdout, end="")
-        wait_to_close(args.wait)
-        echo(stream=sys.stdout)
     return 0
 
 
@@ -2867,7 +2946,7 @@ _claude-session() {
     '(-d --date)'{-d+,--date=}'[date columns]:date columns:(active created both)'
     '(-s --sort)'{-s+,--sort=}'[sort key]:sort key:(active created name path status)'
     '(-R --reverse)'{-R,--reverse}'[reverse the sort order]'
-    '(-i --info-mode)'{-i+,--info-mode=}'[info key display]:mode:(preview fullscreen)'
+    '(-i --info-mode)'{-i+,--info-mode=}'[info window mode]:mode:(preview fullscreen)'
   )
   common=(
     '(- *)'{-h,--help}'[show help and exit]'

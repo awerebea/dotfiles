@@ -821,6 +821,7 @@ The query matches the name and directory columns only.
 | `ctrl-alt-d` | Delete the selected sessions' data, closing open ones (asks)  |
 | `ctrl-r`     | Rename the session under the cursor                           |
 | `ctrl-o`     | Show or hide its info; `esc`, `q` hide it too (see below)     |
+| `alt-z`      | While the info is shown: beside the list or fullscreen        |
 | `alt-p`      | Print its info and quit                                       |
 | `alt-n`      | Fork it into a new session, asking for the fork's name        |
 | `alt-a`      | Cycle the sessions shown: named, all, unnamed                 |
@@ -829,11 +830,18 @@ The query matches the name and directory columns only.
 | `alt-s`      | Cycle the sort: last active, created, name, directory, status |
 | `alt-r`      | Reverse the sort order                                        |
 
-The info key shows the session beside the list, following the cursor
-(`-i/--info-mode preview`, the default), or on the whole screen until `ctrl-o`,
-`esc` or `q` (`fullscreen`). The print key works in both modes: it ends the
-picker and prints the info on stdout, so that it can be piped or kept in the
-scrollback.
+The info key shows the session under the cursor in fzf's preview window, which
+follows the cursor and scrolls (`shift-up/down`): beside the list, or over the
+whole picker with the prompt and the header hidden (fullscreen, fzf 0.59 or
+newer). `ctrl-o`, `esc` and `q` close it (`esc` and `q` only when no other
+action uses them), and `alt-z` switches between the two while it is shown; the
+info key then opens it where it was last. `-i/--info-mode` sets where it opens
+first: `preview` (beside the list, the default) or `fullscreen`. The window's
+label lists its keys. With an older fzf the info is always beside the list and
+`alt-z` is unbound.
+
+The print key works in both modes: it ends the picker and prints the info on
+stdout, so that it can be piped or kept in the scrollback.
 
 The view keys last until the picker closes; their defaults come from the
 options below. Dates sort newest first, names and directories A-Z, statuses
@@ -886,8 +894,9 @@ command line wins over the environment, which wins over the file.
 | `CLAUDE_SESSION_CLAUDE_BIN`   | The claude executable                         |
 | `CLAUDE_SESSION_REGISTRY`     | The registry file                             |
 
-The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `PRINT`, `FORK`,
-`ALL`, `TITLES`, `DATES`, `SORT` and `REVERSE`, e.g. `CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
+The picker actions are `REMOVE`, `PURGE`, `RENAME`, `INFO`, `PRINT`,
+`INFO_MODE`, `FORK`, `ALL`, `TITLES`, `DATES`, `SORT` and `REVERSE`, e.g.
+`CLAUDE_SESSION_KEY_PURGE=ctrl-x`.
 
 Output is colored where it goes to a terminal and plain where it is piped or
 redirected (`auto`, the default; stdout and stderr are judged separately).

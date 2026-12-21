@@ -37,10 +37,11 @@ ONE = "11111111-aaaa-4000-8000-000000000001"
 TWO = "22222222-aaaa-4000-8000-000000000002"
 THREE = "33333333-aaaa-4000-8000-000000000003"
 
-# Fake fzf: saves the arguments (NUL separated) and input of its Nth run, then
+# Fake fzf: tells its version ($FAKE_FZF_VERSION), or saves the arguments (NUL separated) and input of its Nth run, then
 # prints $FAKE_DIR/fzf.N.answer and exits with the code in fzf.N.rc. A run
 # without an answer is cancelled, so an unexpected picker cannot loop.
 FAKE_FZF = """#!/bin/sh
+if [ "$1" = --version ]; then echo "${FAKE_FZF_VERSION:-0.76.0} (fake)"; exit 0; fi
 n=$(( $(cat "$FAKE_DIR/fzf.count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE_DIR/fzf.count"
 printf '%s\\0' "$@" > "$FAKE_DIR/fzf.$n.args"
@@ -113,21 +114,18 @@ class Base(unittest.TestCase):
         *args: str,
         keys: tuple[str, ...] = (),
         width: int = 200,
-        prompt: str = r"\([yY]\|[nN]\): ",
-        all_tty: bool = False,
         **env: str,
     ) -> tuple[int, str, str]:
         """Run with stdin and stderr on a terminal; return (exit code, stdout,
-        terminal output). Each of `keys` answers the next `prompt` (a regex);
-        sent earlier it would be dropped, as the script flushes its input.
-        `all_tty` puts stdout on the terminal too, as fzf's execute does."""
+        terminal output). Each of `keys` answers the next '(y|N): ' prompt;
+        sent earlier it would be dropped, as the script flushes its input."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
         with tempfile.TemporaryFile() as out:
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(SCRIPT), *args],
                 stdin=slave,
-                stdout=slave if all_tty else out,
+                stdout=out,
                 stderr=slave,
                 env={**self.env, **env},
                 cwd=self.root,
@@ -151,7 +149,7 @@ class Base(unittest.TestCase):
                         break
                     screen += data
                     plain = ANSI.sub("", screen.decode(errors="replace"))
-                    prompts = len(re.findall(prompt, plain))
+                    prompts = len(re.findall(r"\([yY]\|[nN]\): ", plain))
                     if answered < min(prompts, len(keys)):
                         # Let it switch the terminal to single key input
                         time.sleep(0.2)
@@ -348,9 +346,7 @@ class TestCli(Base):
             code, _, screen = self.run_tty(*argv)
             self.assertEqual(code, 130, (argv, screen))  # the picker, cancelled
             self.assertIn("Manage Claude Sessions", self.fzf_header(), argv)
-            self.assertTrue(
-                any("--wait=ctrl-o" in arg for arg in self.fzf_args()), argv
-            )
+            self.assertIn("--preview-window=up,99%,wrap,hidden", self.fzf_args())
         # A value that looks like a command is still a value
         r = self.run_py("-s", "name")
         self.assertEqual(r.returncode, 1, r.stderr)  # not a usage error
@@ -747,23 +743,6 @@ class TestPreview(Base):
         self.assertEqual(unnamed["name"], "(unnamed)")
         self.assertEqual(unnamed["directory"], str(self.home / "loose"))
 
-    def test_wait_for_a_closing_key(self) -> None:
-        self.three_sessions()
-        code, out, screen = self.run_tty(
-            "_preview",
-            "--wait=ctrl-o",
-            ONE,
-            keys=("x\x0f",),  # x is ignored, ctrl-o closes
-            prompt=r"back to the list",
-            all_tty=True,
-        )
-        self.assertEqual((code, out), (0, ""), screen)
-        self.assertIn(ONE, screen)
-        self.assertIn("ctrl-o, esc, q: back to the list", screen)
-        # Without a terminal it does not wait
-        self.assertIn(ONE, self.ok("_preview", "--wait=ctrl-o", ONE))
-        self.assertEqual(self.ok("_preview", ""), "")
-
     def test_unknown_session(self) -> None:
         r = self.run_py("_preview", ONE)
         self.assertEqual(r.returncode, 1)
@@ -1154,21 +1133,80 @@ class TestPicker(Base):
         self.assertEqual(self.names()[ONE], "alpha")
         self.assertEqual(self.fzf_runs(), 3)
 
-    def test_info_pane(self) -> None:
+    def bind(self, key: str) -> str:
+        """The action fzf runs for `key` (the last --bind of it)."""
+        binds = [a for a in self.fzf_args() if a.startswith(f"--bind={key}:")]
+        self.assertTrue(binds, key)
+        return binds[-1].removeprefix(f"--bind={key}:")
+
+    def transform(self, key: str, label: str = "", shown: bool = False) -> str:
+        """What the sh transform of `key` answers fzf, with the preview window
+        open (`shown`) or not and its label as fzf reports them."""
+        action = self.bind(key)
+        self.assertTrue(action.startswith("transform"), action)
+        script = action.removeprefix("transform")[1:-1]
+        env = {**self.env, "FZF_PREVIEW_LABEL": label}
+        if shown:
+            env["FZF_PREVIEW_LINES"] = "20"
+        r = subprocess.run(
+            ["sh", "-c", script], capture_output=True, text=True, env=env, check=True
+        )
+        return r.stdout.strip()
+
+    def labels(self) -> tuple[str, str]:
+        """The labels of the info window of a picker started beside the
+        list: (beside the list, fullscreen), as set at the start and by the
+        switch key."""
+        start = next(a for a in self.fzf_args() if a.startswith("--preview-label="))
+        switch = self.transform("alt-z", shown=True)  # to fullscreen
+        full = re.search(r"change-preview-label.(.*?).\+hide-input", switch)
+        assert full is not None, switch
+        return start.removeprefix("--preview-label="), full[1]
+
+    def test_info_beside_the_list(self) -> None:
         self.run_tty("manage")
         args = self.fzf_args()
-        self.assertIn("--bind=ctrl-o:toggle-preview", args)
         self.assertIn("--with-shell=sh -c", args)
-        self.assertIn("--preview-window=right,50%,hidden,wrap", args)
-        self.assertFalse(any("print(info)" in arg for arg in args))
-        # esc and q close the pane before they quit or type
-        binds = [arg for arg in args if arg.startswith(("--bind=esc:", "--bind=q:"))]
-        self.assertEqual(len(binds), 2)
-        self.assertIn("hide-preview", binds[0])
-        self.assertIn("'abort'", binds[0])
-        self.assertIn("'put(q)'", binds[1])
-        # What fzf runs for the pane, with the row's session ID for {1}
-        preview = next(a for a in args if a.startswith("--preview="))
+        self.assertIn("--preview-window=right,50%,wrap,hidden", args)
+        self.assertFalse(any("print(info" in arg for arg in args))
+        side, full = self.labels()
+        self.assertEqual(
+            ANSI.sub("", side),
+            " ctrl-o/esc/q close  alt-z fullscreen  alt-p print & quit ",
+        )
+        self.assertIn("\033[1;33mctrl-o/esc/q\033[0m \033[2mclose\033[0m", side)
+        self.assertEqual(
+            ANSI.sub("", full),
+            " ctrl-o/esc/q close  alt-z beside  alt-p print & quit  "
+            "shift-up/down scroll ",
+        )
+        # The info key opens the window in the mode used last, or closes it
+        closing = "hide-preview+show-input+show-header"
+        for key in ("ctrl-o", "esc", "q"):
+            self.assertEqual(self.transform(key, side, shown=True), closing, key)
+            self.assertEqual(self.transform(key, full, shown=True), closing, key)
+        self.assertEqual(self.transform("ctrl-o", side), "show-preview")
+        self.assertEqual(
+            self.transform("ctrl-o", full), "show-preview+hide-input+hide-header"
+        )
+        self.assertEqual(self.transform("esc", side), "abort")
+        self.assertEqual(self.transform("q", full), "put(q)")
+        # The switch key does nothing while the info is closed
+        self.assertEqual(self.transform("alt-z", side), "")
+        self.assertIn(
+            "change-preview-window(up,99%,wrap)", self.transform("alt-z", side, True)
+        )
+        back = self.transform("alt-z", full, shown=True)
+        self.assertIn("change-preview-window(right,50%,wrap)", back)
+        self.assertTrue(back.endswith("+show-input+show-header"), back)
+        self.assertIn(side, back)
+        # Not in the header
+        self.assertNotIn("alt-z", ANSI.sub("", self.fzf_header()))
+
+    def test_info_preview_command(self) -> None:
+        self.run_tty("manage")
+        # What fzf runs for the window, with the row's session ID for {1}
+        preview = next(a for a in self.fzf_args() if a.startswith("--preview="))
         command = preview.removeprefix("--preview=").replace("{1}", ONE)
         r = subprocess.run(
             ["sh", "-c", command],
@@ -1180,39 +1218,67 @@ class TestPicker(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"session id \033[0m : \033[35m{ONE}", r.stdout)
 
-    def test_info_pane_keys(self) -> None:
-        self.run_tty("manage", "-C", "never", CLAUDE_SESSION_KEY_INFO="q")
-        args = self.fzf_args()
-        self.assertIn("--bind=q:toggle-preview", args)
-        self.assertFalse(any(a.startswith("--bind=q:transform") for a in args))
-        self.assertIn("--color never", next(a for a in args if "--preview=" in a))
-
     def test_info_fullscreen(self) -> None:
-        for env in ({"CLAUDE_SESSION_INFO_MODE": "fullscreen"}, {}):
+        for args, env in (
+            (("-i", "fullscreen"), {}),
+            ((), {"CLAUDE_SESSION_INFO_MODE": "fullscreen"}),
+        ):
             (self.fake_dir / "fzf.count").unlink(missing_ok=True)
-            args = ("-i", "fullscreen") if not env else ()
             self.run_tty("manage", *args, **env)
-            binds = [a for a in self.fzf_args() if a.startswith("--bind=ctrl-o:")]
-            self.assertEqual(len(binds), 1)
-            self.assertTrue(binds[0].startswith("--bind=ctrl-o:execute("), binds)
-            self.assertIn("_preview", binds[0])
-            self.assertIn("--wait=ctrl-o", binds[0])
-            # esc and q keep their usual meaning
-            self.assertFalse(
-                any(a.startswith(("--bind=esc:", "--bind=q:")) for a in self.fzf_args())
+            self.assertIn("--preview-window=up,99%,wrap,hidden", self.fzf_args())
+            label = next(a for a in self.fzf_args() if "--preview-label=" in a)
+            full = label.removeprefix("--preview-label=")
+            self.assertIn("alt-z beside", ANSI.sub("", full))
+            self.assertEqual(
+                self.transform("ctrl-o", full), "show-preview+hide-input+hide-header"
             )
         r = self.run_py("list", "-i", "sideways")
         self.assertEqual(r.returncode, 2)
         r = self.run_py("list", CLAUDE_SESSION_INFO_MODE="sideways")
         self.assertIn("CLAUDE_SESSION_INFO_MODE must be one of", r.stderr)
 
+    def test_info_keys_in_use(self) -> None:
+        # esc and q close the info only when no other action uses them
+        self.run_tty(
+            "manage",
+            "-C",
+            "never",
+            CLAUDE_SESSION_KEY_INFO="q",
+            CLAUDE_SESSION_KEY_FORK="esc",
+            CLAUDE_SESSION_KEY_INFO_MODE="ctrl-z",
+        )
+        start = next(a for a in self.fzf_args() if "--preview-label=" in a)
+        self.assertEqual(
+            start, "--preview-label= q close  ctrl-z fullscreen  alt-p print & quit "
+        )
+        self.assertEqual(self.bind("esc"), "clear-multi+print(fork)+accept")
+        self.assertTrue(self.bind("q").startswith("transform"))
+        self.assertTrue(self.bind("ctrl-z").startswith("transform"))
+        self.assertIn(
+            "--color never", next(a for a in self.fzf_args() if "--preview=" in a)
+        )
+
+    def test_info_with_old_fzf(self) -> None:
+        code, _, screen = self.run_tty(
+            "manage", "-i", "fullscreen", "-v", FAKE_FZF_VERSION="0.58.0"
+        )
+        self.assertEqual(code, 130)
+        self.assertIn("The fullscreen info needs fzf 0.59.0", screen)
+        args = self.fzf_args()
+        self.assertIn("--preview-window=right,50%,wrap,hidden", args)
+        self.assertEqual(self.bind("ctrl-o"), "toggle-preview")
+        self.assertFalse(any(a.startswith("--bind=alt-z:") for a in args))
+        self.assertEqual(self.transform("esc", shown=True), "hide-preview")
+        self.assertEqual(self.transform("q"), "put(q)")
+        start = next(a for a in args if "--preview-label=" in a)
+        self.assertNotIn("alt-z", start)
+
     def test_print_key(self) -> None:
         for mode in ("preview", "fullscreen"):
             (self.fake_dir / "fzf.count").unlink(missing_ok=True)
             self.run_tty("manage", "-i", mode)
-            bind = next(
-                a for a in self.fzf_args() if a.startswith("--bind=alt-p:become(")
-            )
+            bind = self.bind("alt-p")
+            self.assertTrue(bind.startswith("become"), bind)
             self.assertIn("@@claude-session-print@@", bind)
             self.assertIn("_preview", bind)
             self.assertIn("alt-p", ANSI.sub("", self.fzf_header()))
