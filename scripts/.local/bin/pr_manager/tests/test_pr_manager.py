@@ -1713,6 +1713,8 @@ class ManageTests(IsolatedTestCase):
         self.client.calls.clear()
         self.waits = 0
 
+    fzf_version: tuple[int, ...] = (0, 76, 0)
+
     def manage(
         self, *argv: str, actions: tuple[tuple[str, ...], ...] = (), keys: str = ""
     ) -> tuple[int, str, str, Picker]:
@@ -1738,7 +1740,7 @@ class ManageTests(IsolatedTestCase):
             self.waits += 1
 
         with (
-            mock.patch.object(pm, "find_fzf", return_value="fzf"),
+            mock.patch.object(pm, "find_fzf", return_value=("fzf", self.fzf_version)),
             mock.patch.object(pm.subprocess, "run", side_effect=fake_fzf),
             mock.patch.object(pm, "read_key", side_effect=list(keys)),
             mock.patch.object(pm, "wait_for_key", side_effect=wait),
@@ -2134,7 +2136,7 @@ class ManageTests(IsolatedTestCase):
 
     def test_keys_can_be_changed_swapped_and_turned_off(self) -> None:
         os.environ["PR_MANAGER_KEY_OPEN"] = "ctrl-o"
-        os.environ["PR_MANAGER_KEY_PREVIEW"] = "enter"
+        os.environ["PR_MANAGER_KEY_INFO"] = "enter"
         os.environ["PR_MANAGER_KEY_CLOSE"] = ""
         _, _, _, picker = self.manage()
         self.assertEqual(picker.bind("enter"), "toggle-preview")
@@ -2179,7 +2181,7 @@ class ManageTests(IsolatedTestCase):
         _, _, _, picker = self.manage("-t", "ready", actions=(("update", "quick"),))
         self.assertIn(note, picker.results[0][1])
 
-    def test_esc_and_q_close_the_preview_first(self) -> None:
+    def test_esc_and_q_close_the_info_first(self) -> None:
         _, _, _, picker = self.manage()
         for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
             command = picker.bind(key).removeprefix("transform:")
@@ -2190,32 +2192,70 @@ class ManageTests(IsolatedTestCase):
         # a key used for something else keeps its action
         os.environ["PR_MANAGER_KEY_STATS"] = "q"
         self.assertIn(" stats", self.manage()[3].bind("q"))
-        os.environ["PR_MANAGER_KEY_PREVIEW"] = ""
+        os.environ["PR_MANAGER_KEY_INFO"] = ""
         self.assertEqual(self.manage()[3].bind("esc"), "")
 
-    def test_preview_modes(self) -> None:
+    def shell_action(self, bind: str, lines: str) -> str:
+        """What a transform binding answers with FZF_PREVIEW_LINES set to
+        `lines` (empty: the info is not shown)."""
+        env = {**os.environ, "FZF_PREVIEW_LINES": lines}
+        command = bind.removeprefix("transform:")
+        return subprocess.check_output(
+            ["sh", "-c", command], env=env, text=True
+        ).strip()
+
+    def test_info_modes(self) -> None:
         _, _, _, picker = self.manage()
         self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
-        self.assertTrue(any(a.startswith("--preview=") for a in picker.command))
+        self.assertIn("--preview-window=right,50%,hidden,wrap", picker.command)
         header = next(a for a in picker.command if a.startswith("--header="))
-        self.assertIn("alt-e print & quit", header)
-        for mode in (("--preview-mode", "fullscreen"), ()):
+        self.assertIn("ctrl-o info  alt-p print & quit", header)
+        self.assertIn("alt-k approve", header)
+        opening = "show-preview+hide-input+hide-header"
+        closing = "hide-preview+show-input+show-header"
+        for mode in (("--info-mode", "fullscreen"), ()):
             if not mode:
-                os.environ["PR_MANAGER_PREVIEW_MODE"] = "fullscreen"
+                os.environ["PR_MANAGER_INFO_MODE"] = "fullscreen"
             _, _, _, picker = self.manage(*mode)
-            bind = picker.bind("ctrl-o")
-            self.assertRegex(
-                bind, r"^execute\(.* screen \{1\}\)\+transform\(.* after-screen\)$"
-            )
-            self.assertFalse(any(a.startswith("--preview") for a in picker.command))
-            # esc and q act as usual: there is no preview window to close
-            self.assertEqual((picker.bind("esc"), picker.bind("q")), ("", ""))
-        os.environ["PR_MANAGER_PREVIEW_MODE"] = "side"
+            self.assertIn("--preview-window=up,99%,hidden,wrap", picker.command)
+            # the info key, esc and q close it with the prompt and the header
+            # shown again; otherwise they open it, quit and type a q
+            for key, otherwise in (
+                ("ctrl-o", opening),
+                ("esc", "abort"),
+                ("q", "put(q)"),
+            ):
+                self.assertEqual(self.shell_action(picker.bind(key), "20"), closing)
+                self.assertEqual(self.shell_action(picker.bind(key), ""), otherwise)
+        os.environ["PR_MANAGER_INFO_MODE"] = "side"
         code, _, err, _ = self.manage()
         self.assertEqual(code, 1)
-        self.assertIn("PR_MANAGER_PREVIEW_MODE", err)
+        self.assertIn("PR_MANAGER_INFO_MODE", err)
 
-    def test_print_key_prints_the_preview_in_place_of_fzf(self) -> None:
+    def test_fullscreen_info_needs_fzf_0_59(self) -> None:
+        self.fzf_version = (0, 58, 0)
+        _, _, _, picker = self.manage("--info-mode", "fullscreen")
+        self.assertIn("--preview-window=right,50%,hidden,wrap", picker.command)
+        self.assertEqual(picker.bind("ctrl-o"), "toggle-preview")
+
+    def test_info_window_label_shows_its_keys(self) -> None:
+        _, _, _, picker = self.manage()
+        label = next(a for a in picker.command if a.startswith("--preview-label="))
+        self.assertEqual(
+            label,
+            "--preview-label= ctrl-o/esc/q close  alt-p print & quit  "
+            "shift-up/down scroll ",
+        )
+        # keys that other actions use do not close it; no print key, no hint
+        os.environ["PR_MANAGER_KEY_STATS"] = "q"
+        os.environ["PR_MANAGER_KEY_PRINT"] = ""
+        _, _, _, picker = self.manage()
+        label = next(a for a in picker.command if a.startswith("--preview-label="))
+        self.assertEqual(
+            label, "--preview-label= ctrl-o/esc close  shift-up/down scroll "
+        )
+
+    def test_print_key_prints_the_info_in_place_of_fzf(self) -> None:
         _, _, _, picker = self.manage(
             actions=(
                 ("print-action", "api#1"),
@@ -2223,7 +2263,7 @@ class ManageTests(IsolatedTestCase):
                 ("print", "api#1"),
             )
         )
-        self.assertRegex(picker.bind("alt-e"), r"^transform:.* print-action \{1\}$")
+        self.assertRegex(picker.bind("alt-p"), r"^transform:.* print-action \{1\}$")
         action = picker.results[0][1].strip()
         self.assertRegex(action, r"^become\(.* _manage \S+ print 'api#1'\)$")
         self.assertEqual(picker.results[1][1].strip(), "")  # no pull request
@@ -2231,32 +2271,7 @@ class ManageTests(IsolatedTestCase):
         self.assertIn("#1 Mine ready", printed)
         self.assertNotIn("\033[", printed)  # stdout is not a terminal
         os.environ["PR_MANAGER_KEY_PRINT"] = ""
-        self.assertEqual(self.manage()[3].bind("alt-e"), "")
-
-    def test_fullscreen_preview_can_ask_to_print(self) -> None:
-        for pressed, prints in (("\x1be", True), ("q", False), ("\x1b[A", False)):
-            with mock.patch.object(pm, "read_key_sequence", return_value=pressed):
-                _, _, _, picker = self.manage(
-                    "--preview-mode",
-                    "fullscreen",
-                    actions=(("screen", "api#1"), ("after-screen",), ("after-screen",)),
-                )
-            screen, after, again = (r[1] for r in picker.results)
-            self.assertIn("#1 Mine ready", screen)
-            self.assertIn("Any key: back to the list; alt-e: print it and quit", screen)
-            self.assertEqual("become(" in after, prints, pressed)
-            self.assertEqual(again.strip(), "")  # asked for once
-
-    def test_key_sequences(self) -> None:
-        for key, sequence in (
-            ("ctrl-o", "\x0f"),
-            ("alt-e", "\x1be"),
-            ("alt-E", "\x1bE"),
-            ("esc", "\x1b"),
-            ("q", "q"),
-            ("f1", ""),
-        ):
-            self.assertEqual(pm.key_sequence(key), sequence, key)
+        self.assertEqual(self.manage()[3].bind("alt-p"), "")
 
     def test_sort_arrow_of_the_view_is_green(self) -> None:
         with mock.patch.object(pm.COLOR, "stdout", True):
