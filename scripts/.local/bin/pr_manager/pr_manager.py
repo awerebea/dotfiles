@@ -148,7 +148,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "4.3.0"
+__version__ = "4.3.1"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -1154,16 +1154,30 @@ class Client:
         return response.json() if response.content else None
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        """A GraphQL call returning its `data`."""
-        response = self.request(
-            "POST", "graphql", json={"query": query, "variables": variables}
-        )
-        try:
-            body = response.json()
-        except ValueError as exc:
-            raise AppError(
-                f"GitHub GraphQL returned a non-JSON response ({response.status_code})"
-            ) from exc
+        """A GraphQL call returning its `data`. A reply that is not JSON (GitHub
+        sends one with status 200 when a slow query gives out) is retried with
+        the RETRY_DELAYS backoff."""
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            response = self.request(
+                "POST", "graphql", json={"query": query, "variables": variables}
+            )
+            try:
+                body = response.json()
+                break
+            except ValueError:
+                last = f"a non-JSON response ({response.status_code})"
+                if attempt == len(RETRY_DELAYS):
+                    raise AppError(
+                        f"GitHub GraphQL returned {last} {attempt + 1} times"
+                    ) from None
+                logging.warning(
+                    "GitHub GraphQL returned %s; retrying in %ss (attempt %s of %s)",
+                    last,
+                    RETRY_DELAYS[attempt],
+                    attempt + 1,
+                    len(RETRY_DELAYS) + 1,
+                )
+                time.sleep(RETRY_DELAYS[attempt])
         if body.get("errors"):
             messages = "; ".join(str(e.get("message", e)) for e in body["errors"])
             raise AppError(f"GitHub GraphQL error: {messages}")
@@ -1631,10 +1645,16 @@ def apply_changes(
     changed: Sequence[tuple[str, dict[str, Any]]],
 ) -> None:
     """Store all open pull requests (the cached open ones are replaced) and
-    the changed ones in any state, each once, in the cached repositories."""
+    the changed ones in any state, each once, in the cached repositories. A
+    changed one still open keeps the checks the search of open ones read
+    (the search of changed ones, in any state, does not ask for them)."""
     by_repo: dict[str, dict[int, dict[str, Any]]] = {}
     for repo, pr in (*opened, *changed):
-        by_repo.setdefault(repo, {})[pr["number"]] = pr
+        known = by_repo.setdefault(repo, {})
+        before = known.get(pr["number"])
+        if before and "checks" in before and pr["state"] == "open":
+            pr = {**pr, "checks": before["checks"]}
+        known[pr["number"]] = pr
     for name, entry in cache["repos"].items():
         fresh = by_repo.get(name, {})
         kept = [

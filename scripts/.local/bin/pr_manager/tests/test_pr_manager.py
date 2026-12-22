@@ -1552,6 +1552,23 @@ class ClientTests(IsolatedTestCase):
         self.assertIn("-> 200", text)
         self.assertNotIn("Bearer", text)
 
+    def broken(self) -> Any:
+        resp = self.response(200, {})
+        resp.json.side_effect = ValueError("not JSON")
+        return resp
+
+    def test_retries_graphql_replies_that_are_not_json(self) -> None:
+        client = self.build_client(
+            self.broken(), self.response(200, {"data": {"x": 1}})
+        )
+        with mock.patch.object(pm.time, "sleep") as sleep:
+            self.assertEqual(client.graphql("query", {}), {"x": 1})
+        sleep.assert_called_once_with(pm.RETRY_DELAYS[0])
+        client = self.build_client(*[self.broken()] * (len(pm.RETRY_DELAYS) + 1))
+        with mock.patch.object(pm.time, "sleep"), self.assertRaises(pm.AppError) as ctx:
+            client.graphql("query", {})
+        self.assertIn("non-JSON response (200) 4 times", str(ctx.exception))
+
     def test_gives_up_after_the_retries(self) -> None:
         client = self.build_client(*[self.response(503)] * (len(pm.RETRY_DELAYS) + 1))
         with mock.patch.object(pm.time, "sleep"), self.assertRaises(pm.AppError) as ctx:
@@ -1805,6 +1822,26 @@ class IncrementalTests(IsolatedTestCase):
         scans = [c[1] for c in self.client.calls if c[0] == "GRAPHQL"]
         self.assertEqual(scans, ["fresh"])
         self.assertNotIn("2026-06-01T00:00:00Z", self.moments())
+
+    def test_update_keeps_checks_of_changed_open_ones(self) -> None:
+        self.collect()
+        self.age_cache("2026-06-01T00:00:00Z")
+        later = "2026-06-02T00:00:00Z"
+        self.client.repos["web"].append(
+            node(4, "New", updatedAt=later, commits=rollup(SUCCESS=2, FAILURE=1))
+        )
+        self.client.repos["api"][0].update(state="MERGED", updatedAt=later)
+        self.client.repos["api"][0]["commits"] = rollup(SUCCESS=1)
+        code, _, err = run_main("sync", "--incremental")
+        self.assertEqual(code, 0, err)
+        prs = {
+            pr["number"]: pr
+            for entry in self.cache()["repos"].values()
+            for pr in entry["prs"]
+        }
+        # found by both searches: the search of open ones read its checks
+        self.assertEqual(prs[4]["checks"], [2, 1, 0])
+        self.assertNotIn("checks", prs[1])  # merged meanwhile
 
     def test_failed_update_keeps_the_saved_time(self) -> None:
         self.collect()
