@@ -148,7 +148,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "4.3.1"
+__version__ = "4.3.2"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -950,7 +950,12 @@ def search_prs_query(fields: str) -> str:
 PR_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-    f"{PR_FIELDS} id headRefName headRepository {{ nameWithOwner }} }} }} }}"
+    f"{PR_FIELDS} id headRefName "
+    "headRepository { nameWithOwner defaultBranchRef { name } } "
+    # What GitHub would answer to deleting the branch: refUpdateRule is the
+    # part of the branch protection non-admins see, rules the rulesets
+    "headRef { refUpdateRule { allowsDeletions } rules(first: 100) { nodes { type } } } "
+    "} } }"
 )
 
 STATE_QUALIFIERS = {
@@ -1366,7 +1371,33 @@ def fetch_pull_request(
     pr["head_ref"] = node.get("headRefName") or ""
     pr["head_repo"] = (node.get("headRepository") or {}).get("nameWithOwner") or ""
     pr["id"] = node.get("id") or ""
+    pr["keep_branch"] = keep_branch_reason(node, f"{org}/{repo}")
     return pr
+
+
+def keep_branch_reason(node: dict[str, Any], repo: str) -> str:
+    """Why the head branch of a pull request node read with PR_QUERY is not to
+    be deleted: in another repository (a fork), already gone, the default
+    branch, or protected by a rule against deletion; empty when deleting it
+    should work."""
+    head = node.get("headRefName") or ""
+    head_repo = node.get("headRepository") or {}
+    if not head:
+        return "no branch"
+    if str(head_repo.get("nameWithOwner") or "").lower() != repo.lower():
+        return f"it is in {head_repo.get('nameWithOwner') or 'a deleted fork'}"
+    if head == (head_repo.get("defaultBranchRef") or {}).get("name"):
+        return "it is the default branch"
+    ref = node.get("headRef")
+    if not ref:
+        return "it no longer exists"
+    rule = ref.get("refUpdateRule")
+    if rule and rule.get("allowsDeletions") is False:
+        return "branch protection does not allow deleting it"
+    rules = (ref.get("rules") or {}).get("nodes") or []
+    if any((r or {}).get("type") == "DELETION" for r in rules):
+        return "a ruleset does not allow deleting it"
+    return ""
 
 
 def fetch_prs_by_numbers(
@@ -2956,10 +2987,11 @@ def merge_one(
         return "failed", asking
     print(f"{stamp()} {paint('Merged', COLOR_GREEN_BOLD)}")
     remove_cached_pr(ctx.cache, row.repo, pr["number"])
-    if (
-        live["head_ref"]
-        and live["head_repo"].lower() == f"{args.org}/{row.repo}".lower()
-    ):
+    if live["keep_branch"]:
+        if live["head_ref"]:
+            note = f"Kept the branch {live['head_ref']}: {live['keep_branch']}"
+            print(f"{stamp()} {paint(note, COLOR_DIM)}")
+    else:
         try:
             client.rest(
                 "DELETE",
@@ -4230,8 +4262,8 @@ def act_close(
         row.pr["state"] = "closed"
         print(f"{paint('Closed', COLOR_GREEN_BOLD)} {row_key(row)}")
         if answer != "close" and live and live["head_ref"]:
-            if live["head_repo"].lower() != f"{args.org}/{row.repo}".lower():
-                print(f"  the branch is in {live['head_repo']}; left alone")
+            if live["keep_branch"]:
+                print(f"  kept the branch {live['head_ref']}: {live['keep_branch']}")
                 continue
             try:
                 client.rest(

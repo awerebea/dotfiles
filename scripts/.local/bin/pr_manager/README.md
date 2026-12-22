@@ -22,7 +22,7 @@ ln -s "$PWD/pr_manager.py" ~/.local/bin/pr-manager
 |---|---|
 | `sync` | Refresh the cache: forget deleted or archived repositories, scan the others (`-s` states, `-N/--new-only` only repositories not scanned yet, which also resumes an interrupted sync; `--incremental` and `--since WHEN` only what changed, see Collecting everything) |
 | `list` | Show pull requests: refreshes the ones it shows first (see Updating), and shows the cache with a warning when GitHub cannot be used |
-| `merge` | Merge open, approved, mergeable, non-draft pull requests; each is checked again on GitHub right before merging, merged with a merge commit and its branch deleted |
+| `merge` | Merge open, approved, mergeable, non-draft pull requests; each is checked again on GitHub right before merging, merged with a merge commit and its branch deleted, unless GitHub would refuse: a branch in a fork, the default branch, or one whose branch protection or ruleset forbids deleting it is kept with a note (read with the same check, no extra request) |
 | `manage` | Browse the cached pull requests in fzf and act on them with keys (see Manage) |
 | `config` | Show every setting, including those only some commands use, and where it comes from; `--show-config` shows the settings of the command line it is appended to |
 
@@ -57,7 +57,7 @@ After that, a full update (`-U`, `alt-U` in `manage`, or `sync --incremental`) o
 | `alt-m` | Merge: pull requests that are not ready are skipped with the reason, the rest are listed and merged as by `merge` (questions, `--delay`) |
 | `alt-k` | Approve (your own pull requests are skipped; GitHub refuses them), after one question |
 | `alt-w` | Convert to draft, or mark a draft ready for review |
-| `alt-x` | Close, after one question that can also delete the branches (`y`, `d`, `N`); asked even with `--no-input` |
+| `alt-x` | Close, after one question that can also delete the branches (`y`, `d`, `N`; the branches `merge` keeps are kept here too); asked even with `--no-input` |
 | `ctrl-r` | Refresh from GitHub |
 | `tab`, `ctrl-t` / `ctrl-a` | Select / select all shown |
 | `alt-l` | Refresh every pull request shown (after the fzf query) |

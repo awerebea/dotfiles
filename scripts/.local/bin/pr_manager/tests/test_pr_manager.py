@@ -175,11 +175,15 @@ class FakeClient:
         if "pullRequest(number" in query and "$number" in query:
             self.calls.append(("GRAPHQL", name))
             found = [n for n in nodes if n["number"] == variables["number"]]
-            pr = dict(
-                found[0],
-                headRefName="topic",
-                headRepository={"nameWithOwner": f"example-org/{name}"},
-            )
+            pr = {
+                "headRefName": "topic",
+                "headRepository": {
+                    "nameWithOwner": f"example-org/{name}",
+                    "defaultBranchRef": {"name": "main"},
+                },
+                "headRef": {"refUpdateRule": None, "rules": {"nodes": []}},
+                **(found[0] if found else {}),
+            }
             return {"repository": {"pullRequest": pr if found else None}}
         aliases = re.findall(r"pr(\d+): pullRequest", query)
         if aliases:
@@ -927,6 +931,27 @@ class MergeTests(IsolatedTestCase):
         numbers = [p["number"] for p in self.cache()["repos"]["api"]["prs"]]
         self.assertNotIn(1, numbers)
 
+    def test_merge_keeps_branches_github_would_not_delete(self) -> None:
+        self.client.repos["api"][0]["headRefName"] = "main"  # the default
+        self.client.repos["web"][0]["headRef"] = {
+            "refUpdateRule": {"allowsDeletions": False},
+            "rules": {"nodes": []},
+        }
+        code, out, err = run_main("merge", "-y", "-d", "0", "-C", "never")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.merges(),
+            [
+                ("PUT", "repos/example-org/api/pulls/1/merge"),
+                ("PUT", "repos/example-org/web/pulls/3/merge"),
+            ],
+        )
+        self.assertIn("Kept the branch main: it is the default branch", out)
+        self.assertIn(
+            "Kept the branch topic: branch protection does not allow deleting it", out
+        )
+        self.assertNotIn("was not deleted", err)
+
     def test_delay_between_merges(self) -> None:
         with mock.patch.object(pm.time, "sleep") as sleep:
             run_main("merge", "-y", "-d", "7")
@@ -1568,6 +1593,37 @@ class ClientTests(IsolatedTestCase):
         with mock.patch.object(pm.time, "sleep"), self.assertRaises(pm.AppError) as ctx:
             client.graphql("query", {})
         self.assertIn("non-JSON response (200) 4 times", str(ctx.exception))
+
+    def test_keep_branch_reason(self) -> None:
+        def reason(**fields: Any) -> str:
+            base: dict[str, Any] = {
+                "headRefName": "topic",
+                "headRepository": {
+                    "nameWithOwner": "org/r",
+                    "defaultBranchRef": {"name": "develop"},
+                },
+                "headRef": {"refUpdateRule": None, "rules": {"nodes": []}},
+            }
+            return pm.keep_branch_reason({**base, **fields}, "org/r")
+
+        self.assertEqual(reason(), "")
+        self.assertEqual(reason(headRefName="develop"), "it is the default branch")
+        self.assertEqual(
+            reason(headRepository={"nameWithOwner": "someone/r"}),
+            "it is in someone/r",
+        )
+        self.assertEqual(reason(headRepository=None), "it is in a deleted fork")
+        self.assertEqual(reason(headRef=None), "it no longer exists")
+        protected = {"refUpdateRule": {"allowsDeletions": False}, "rules": None}
+        self.assertEqual(
+            reason(headRef=protected), "branch protection does not allow deleting it"
+        )
+        allowed = {"refUpdateRule": {"allowsDeletions": True}, "rules": None}
+        self.assertEqual(reason(headRef=allowed), "")
+        ruleset = {"rules": {"nodes": [{"type": "UPDATE"}, {"type": "DELETION"}]}}
+        self.assertEqual(
+            reason(headRef=ruleset), "a ruleset does not allow deleting it"
+        )
 
     def test_gives_up_after_the_retries(self) -> None:
         client = self.build_client(*[self.response(503)] * (len(pm.RETRY_DELAYS) + 1))
