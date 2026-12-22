@@ -51,7 +51,7 @@ from typing import Any, TextIO
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -277,6 +277,11 @@ class Printed(Exception):
     """The print key printed the info of a session: exit with code 0."""
 
 
+class Cancelled(Exception):
+    """The user closed the picker (esc or ctrl-c in fzf): not an error, so
+    exit with code 0, as fzf-git-branches and fzf-cd do."""
+
+
 log = logging.getLogger(PROG_NAME)
 
 LOG_LEVEL_HELP = (
@@ -475,6 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
             '  "hooks": {"SessionEnd": [{"hooks": [{"type": "command",\n'
             f'    "command": "{PROG_NAME} hook"}}]}}]}}\n\n'
             f"Without a command, '{PROG_NAME} manage' runs.\n"
+            "Exit codes: 0 done or cancelled, 1 error, 2 usage error, 130 "
+            "interrupted.\n"
             "Precedence: command line > environment > config file > default."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1752,7 +1759,7 @@ def run_fzf(
         echo(result.stdout.removeprefix(f"{PRINT_MARK}\n"), sys.stdout, end="")
         raise Printed
     if result.returncode == FZF_CANCELLED:
-        raise KeyboardInterrupt
+        raise Cancelled
     # Output: query, the --expect key (or ""), print() text, selected lines
     query, key, *rest = [*result.stdout.rstrip("\n").split("\n"), "", ""]
     action = {keys["remove"]: "remove", keys["purge"]: "purge"}.get(key, "")
@@ -2133,7 +2140,8 @@ def purge_sessions(
     path: Path, chosen: list[str], sessions: dict[str, dict[str, str]]
 ) -> bool:
     """Delete sessions' data for good after one confirmation, closing open
-    ones first. Return False when cancelled or nothing was left to purge.
+    ones first. Return False when a session could not be purged or none was
+    left to purge; declining the confirmation is no failure.
     """
     own = ancestors()
     for session_id in chosen:
@@ -2149,7 +2157,7 @@ def purge_sessions(
     show_purge_plan(chosen, sessions, files)
     if not confirm("Proceed?"):
         dim("Purge cancelled")
-        return False
+        return True
     purged = True
     for session_id in chosen:
         try:
@@ -2863,7 +2871,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
             name = ask_fork_name(session_id, entry)
             if name is None:
                 dim("Fork cancelled")
-                return 1
+                return 0
         else:
             name = f"{entry['name']}{FORK_SUFFIX}" if entry.get("name") else ""
     return fork_session(args, config, session_id, entry, name.strip())
@@ -3173,7 +3181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AppError as exc:
         report(str(exc))
         return 1
-    except Printed:
+    except (Printed, Cancelled):
         return 0
     except KeyboardInterrupt:
         echo()

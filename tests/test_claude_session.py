@@ -16,6 +16,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -347,7 +348,7 @@ class TestCli(Base):
         ):
             (self.fake_dir / "fzf.count").unlink(missing_ok=True)
             code, _, screen = self.run_tty(*argv)
-            self.assertEqual(code, 130, (argv, screen))  # the picker, cancelled
+            self.assertEqual(code, 0, (argv, screen))  # the picker, cancelled
             self.assertIn("Manage Claude Sessions", self.fzf_header(), argv)
             self.assertIn("--preview-window=up,99%,wrap,hidden", self.fzf_args())
         # A value that looks like a command is still a value
@@ -833,7 +834,7 @@ class TestRemove(Base):
         history.write_text("kept\n")
         for answer in ("", "n", "\n"):
             r = self.run_py("remove", "-P", "alpha", stdin=answer)
-            self.assertEqual(r.returncode, 1, answer)
+            self.assertEqual(r.returncode, 0, answer)  # declined: no error
             self.assertIn("Purge cancelled", r.stderr)
         self.assertTrue(all(p.exists() for p in data))
         r = self.run_py("remove", "-P", "alpha", stdin="y")
@@ -1057,7 +1058,7 @@ class TestPicker(Base):
         for locale, mark, rule in ((UTF8, "\u25bc", "\u2500"), ("C", "v", "-")):
             (self.fake_dir / "fzf.count").unlink(missing_ok=True)
             code, _, _ = self.run_tty("manage", LC_ALL=locale)
-            self.assertEqual(code, 130)  # cancelled
+            self.assertEqual(code, 0)  # cancelled
             header = self.fzf_header()
             self.assertIn("\033[1;33mctrl-d\033[0m \033[2mremove\033[0m", header)
             title, keys, view, blank, columns, line = header.split("\n")
@@ -1111,7 +1112,7 @@ class TestPicker(Base):
         views = ("scope", "titles", "dates", "sort", "reverse")
         self.answer(*(self.pick(action=view) for view in views))
         code, _, _ = self.run_tty("manage")
-        self.assertEqual((code, self.fzf_runs()), (130, 6))
+        self.assertEqual((code, self.fzf_runs()), (0, 6))
         self.assertEqual(len(self.fzf_ids(1)), 3)
         self.assertEqual(len(self.fzf_ids(2)), 4)
         self.assertNotIn("AI TITLE", self.fzf_header(2))
@@ -1131,7 +1132,7 @@ class TestPicker(Base):
             (self.fake_dir / "fzf.count").unlink(missing_ok=True)
             self.answer(self.pick(ONE, TWO, key="ctrl-d"))
             code, _, _ = self.run_tty("manage", keys=(key,))
-            self.assertEqual((code, self.fzf_runs()), (130, 2))
+            self.assertEqual((code, self.fzf_runs()), (0, 2))
             self.assertEqual(len(self.names()), left, key)
         self.assertEqual(self.fzf_ids(2), [THREE])
 
@@ -1291,7 +1292,7 @@ class TestPicker(Base):
         code, _, screen = self.run_tty(
             "manage", "-i", "fullscreen", "-v", FAKE_FZF_VERSION="0.58.0"
         )
-        self.assertEqual(code, 130)
+        self.assertEqual(code, 0)
         self.assertIn("The fullscreen info needs fzf 0.59.0", screen)
         args = self.fzf_args()
         self.assertIn("--preview-window=right,50%,wrap,hidden", args)
@@ -1333,9 +1334,43 @@ class TestPicker(Base):
         self.assertIn("--fork-session", ran)
         self.assertEqual(ran[-2:], ["--name", "alpha-fork"])
 
+    def test_cancel_exits_0(self) -> None:
+        for args in (("manage",), ("info",), ("remove", "a"), ("fork", "zz")):
+            (self.fake_dir / "fzf.count").unlink(missing_ok=True)
+            code, out, screen = self.run_tty(*args)
+            self.assertEqual((code, out), (0, ""), (args, screen))
+            self.assertNotIn("Error", screen)
+        # The name prompt of fork, cancelled
+        (self.fake_dir / "fzf.count").unlink()
+        self.answer(130)
+        code, _, screen = self.run_tty("fork", "alpha")
+        self.assertEqual(code, 0)
+        self.assertIn("Fork cancelled", screen)
+        self.assertIsNone(self.ran("claude"))
+        self.assertEqual(len(self.names()), 3)
+
+    def test_interrupt_exits_130(self) -> None:
+        # Ctrl-C (SIGINT) at a question outside fzf
+        with subprocess.Popen(
+            [sys.executable, "-I", str(SCRIPT), "remove", "-P", "alpha"],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self.env,
+            text=True,
+        ) as proc:
+            assert proc.stderr is not None
+            seen = ""
+            while "Proceed?" not in seen:
+                char = proc.stderr.read(1)
+                self.assertTrue(char, seen)
+                seen += char
+            proc.send_signal(signal.SIGINT)
+            self.assertEqual(proc.wait(timeout=30), 130)
+        self.assertIn(ONE, self.names())
+
     def test_fork_cancelled_returns_to_the_picker(self) -> None:
         self.answer(self.pick(ONE, action="fork"), 130)
-        self.assertEqual(self.run_tty("manage")[0], 130)
+        self.assertEqual(self.run_tty("manage")[0], 0)
         self.assertEqual(self.fzf_runs(), 3)
         self.assertIsNone(self.ran("claude"))
 
@@ -1351,7 +1386,7 @@ class TestPicker(Base):
         self.open_session(ONE, "alpha", tmux="main:@1.%5")
         self.answer(self.pick(ONE))
         code, _, _ = self.run_tty("manage", keys=("n",), TMUX="x")
-        self.assertEqual((code, self.fzf_runs()), (130, 2))
+        self.assertEqual((code, self.fzf_runs()), (0, 2))
         self.assertIsNone(self.ran("tmux"))
 
     def test_ambiguous_name_offers_only_the_matches(self) -> None:

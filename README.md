@@ -913,6 +913,12 @@ file read and command run, fzf included). `-v/--verbose` is short for `info`.
 Results such as `Removed:` or `Renamed:` are always shown. Like `--color`, both
 options can come before or after the command.
 
+#### Exit codes
+
+0 done or cancelled (esc or ctrl-c in the picker, a declined confirmation or
+an empty name prompt), 1 error, 2 usage error, 130 interrupted with Ctrl-C
+outside the picker.
+
 #### Where things are stored
 
 | Path                                           | Contents                                                       |
