@@ -1076,9 +1076,16 @@ bind -n C-l run "($is_vim && tmux send-keys C-l) || tmux select-pane -R"
 
 bind -n 'C-\' if-shell "$is_vim" "send-keys 'C-\\'" "select-pane -l"
 
-# clear both screen and history
-bind -n M-l run "($is_vim && tmux send-keys M-l) || \
-                    (tmux send-keys C-l; sleep 0.1; tmux clear-history)"
+# clear both screen and history, but only at a shell prompt; any other
+# foreground program (vim, fzf, pr-manager, ...) gets M-l itself
+is_shell="ps -o state= -o comm= -t '#{pane_tty}' | awk '\$1 ~ /\\+/ { n++; if (\$2 !~ /^-?([^ ]*\\/)?(zsh|bash|sh|fish|dash|ksh)$/) other = 1 } END { exit !(n && !other) }'"
+bind -n M-l if-shell "$is_shell" {
+  send-keys C-l
+  run 'sleep 0.1'
+  clear-history
+} {
+  send-keys M-l
+}
 
 # focus events enabled for terminals that support them
 set -g focus-events on
