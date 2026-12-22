@@ -45,7 +45,7 @@ import time
 import tty
 import webbrowser
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -148,7 +148,7 @@ import requests
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "4.2.0"
+__version__ = "4.3.0"
 # Canonical program name for the version output
 PROG_NAME = "pr-manager"
 # Name the script was invoked as (a symlink may rename it), for usage messages
@@ -230,7 +230,19 @@ MERGEABLE_FILTERS: dict[str, Callable[[str], bool]] = {
     "unknown": lambda m: m == "unknown",
     "not-mergeable": lambda m: m != "mergeable",
 }
-SORT_FIELDS = ("repo", "author", "age", "status", "state", "mergeable")
+SORT_FIELDS = (
+    "repo",
+    "author",
+    "age",
+    "status",
+    "state",
+    "mergeable",
+    "behind",
+    "checks",
+)
+# Columns shown only on request (--show-behind, --show-checks), by the dest
+# of the setting that shows each
+OPTIONAL_COLUMNS = {"behind": "show_behind", "checks": "show_checks"}
 
 COLOR_RESET = "\033[0m"
 COLOR_RED = "\033[31m"
@@ -373,6 +385,8 @@ SETTINGS = (
     Setting("PR_MANAGER_NO_INPUT", "no_input", "bool", False, "--no-input"),
     Setting("PR_MANAGER_IGNORE_CASE", "ignore_case", "bool", False, "--ignore-case"),
     Setting("PR_MANAGER_SAVE_VIEW", "save_view", "bool", False, "--save-view"),
+    Setting("PR_MANAGER_SHOW_BEHIND", "show_behind", "bool", False, "--show-behind"),
+    Setting("PR_MANAGER_SHOW_CHECKS", "show_checks", "bool", False, "--show-checks"),
     Setting(
         "PR_MANAGER_INFO_MODE",
         "info_mode",
@@ -897,27 +911,48 @@ def get_github_token(
 # ---------------------------------------------------------------------------
 
 PR_FIELDS = (
-    "number title url state reviewDecision mergeable isDraft createdAt author { login }"
+    "number title url state reviewDecision mergeable isDraft createdAt author { login } "
+    # True when GitHub offers "Update branch": the head is behind its base
+    "viewerCanUpdateBranch"
 )
-REPO_PRS_QUERY = (
-    "query($owner: String!, $name: String!, $cursor: String, "
-    "$states: [PullRequestState!]) { repository(owner: $owner, name: $name) { "
-    "pullRequests(first: 100, after: $cursor, states: $states) { "
-    f"nodes {{ {PR_FIELDS} }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
+# The CI checks of the latest commit, counted by state without listing them
+# (no extra cost); asked for only where open pull requests are read, since
+# they are kept for those only
+CHECKS_FIELDS = (
+    "commits(last: 1) { nodes { commit { statusCheckRollup { contexts { "
+    "checkRunCountsByState { state count } "
+    "statusContextCountsByState { state count } } } } } }"
 )
+OPEN_PR_FIELDS = f"{PR_FIELDS} {CHECKS_FIELDS}"
+
+
+def repo_prs_query(fields: str) -> str:
+    """The query of a repository's pull requests in some states, a page at a
+    time, with the pull request `fields`."""
+    return (
+        "query($owner: String!, $name: String!, $cursor: String, "
+        "$states: [PullRequestState!]) { repository(owner: $owner, name: $name) { "
+        "pullRequests(first: 100, after: $cursor, states: $states) { "
+        f"nodes {{ {fields} }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
+    )
+
+
+def search_prs_query(fields: str) -> str:
+    """The search query of pull requests, with the pull request `fields`."""
+    return (
+        "query($q: String!, $first: Int!, $cursor: String) { "
+        "search(query: $q, type: ISSUE, first: $first, after: $cursor) { "
+        "issueCount pageInfo { hasNextPage endCursor } "
+        f"nodes {{ ... on PullRequest {{ {fields} repository {{ name }} }} }} }} }}"
+    )
+
+
 PR_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
     f"{PR_FIELDS} id headRefName headRepository {{ nameWithOwner }} }} }} }}"
 )
 
-
-SEARCH_QUERY = (
-    "query($q: String!, $first: Int!, $cursor: String) { "
-    "search(query: $q, type: ISSUE, first: $first, after: $cursor) { "
-    "issueCount pageInfo { hasNextPage endCursor } "
-    f"nodes {{ ... on PullRequest {{ {PR_FIELDS} repository {{ name }} }} }} }} }}"
-)
 STATE_QUALIFIERS = {
     "open": "is:open",
     "merged": "is:merged",
@@ -1188,7 +1223,95 @@ def normalize_pr(node: dict[str, Any]) -> dict[str, Any]:
         "mergeable": str(node.get("mergeable") or "").lower(),
         "draft": bool(node.get("isDraft")),
         "created_at": node.get("createdAt") or "",
+        **behind_field(node),
+        **checks_field(node),
     }
+
+
+def behind_field(node: dict[str, Any]) -> dict[str, bool]:
+    """The `behind` field of an open pull request: whether its head is behind
+    the base branch, as far as GitHub tells (viewerCanUpdateBranch: also
+    false where the token cannot update the branch, such as a fork that does
+    not allow edits by maintainers). Not kept for the other states."""
+    if str(node.get("state") or "").lower() != "open":
+        return {}
+    return {"behind": bool(node.get("viewerCanUpdateBranch"))}
+
+
+# GitHub's check run and commit status states -> the group counted for them;
+# the others (skipped, neutral, stale) are not counted, as on GitHub
+CHECK_GROUPS = {
+    "SUCCESS": 0,
+    "FAILURE": 1,
+    "TIMED_OUT": 1,
+    "STARTUP_FAILURE": 1,
+    "CANCELLED": 1,
+    "ACTION_REQUIRED": 1,
+    "ERROR": 1,
+    "QUEUED": 2,
+    "IN_PROGRESS": 2,
+    "PENDING": 2,
+    "WAITING": 2,
+    "EXPECTED": 2,
+}
+
+
+def checks_field(node: dict[str, Any]) -> dict[str, list[int]]:
+    """The `checks` field of an open pull request read with CHECKS_FIELDS:
+    the [passed, failed, running] checks of its latest commit ([] without
+    checks). Not kept for the other states, nor when not read."""
+    if str(node.get("state") or "").lower() != "open" or "commits" not in node:
+        return {}
+    commits = (node.get("commits") or {}).get("nodes") or [{}]
+    rollup = ((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup")
+    if not rollup:
+        return {"checks": []}
+    counts = [0, 0, 0]
+    contexts = rollup.get("contexts") or {}
+    for key in ("checkRunCountsByState", "statusContextCountsByState"):
+        for item in contexts.get(key) or []:
+            group = CHECK_GROUPS.get(str(item.get("state")))
+            if group is not None:
+                counts[group] += int(item.get("count") or 0)
+    return {"checks": counts if any(counts) else []}
+
+
+def checks_text(pr: dict[str, Any]) -> str:
+    """The CHECKS cell without colors: passed/failed, with /running while
+    some run; ? when not known yet, empty without checks or when not open."""
+    if pr["state"] != "open":
+        return ""
+    if "checks" not in pr:
+        return "?"
+    if not pr["checks"]:
+        return ""
+    passed, failed, running = pr["checks"]
+    return f"{passed}/{failed}" + (f"/{running}" if running else "")
+
+
+def checks_cell(pr: dict[str, Any], width: int) -> str:
+    """The CHECKS cell, padded to `width`: passed in green, failed in red and
+    running in yellow (a 0 dim), the slashes in the default color."""
+    text = checks_text(pr)
+    if not pr.get("checks") or text == "?":
+        return paint(f"{text:<{width}}", COLOR_DIM)
+    numbers = text.split("/")
+    colors = (COLOR_GREEN, COLOR_RED, COLOR_YELLOW)
+    painted = "/".join(
+        paint(n, COLOR_DIM if n == "0" else color)
+        for n, color in zip(numbers, colors, strict=False)
+    )
+    return painted + " " * (width - len(text))
+
+
+def behind_text(pr: dict[str, Any]) -> str:
+    """The BEHIND cell: behind, ? when not known yet (cached before it was
+    kept), empty when up to date or not open."""
+    if pr["state"] != "open":
+        return ""
+    if "behind" not in pr:
+        return "?"
+    return "behind" if pr["behind"] else ""
 
 
 def fetch_repository_prs(
@@ -1199,7 +1322,9 @@ def fetch_repository_prs(
     cursor: str | None = None
     while True:
         data = client.graphql(
-            REPO_PRS_QUERY,
+            # Checks only for a scan of open pull requests: a scan of the
+            # closed and merged ones would read them in vain
+            repo_prs_query(OPEN_PR_FIELDS if set(states) == {"open"} else PR_FIELDS),
             {
                 "owner": org,
                 "name": repo,
@@ -1239,7 +1364,7 @@ def fetch_prs_by_numbers(
     for start in range(0, len(numbers), NUMBERS_CHUNK):
         chunk = numbers[start : start + NUMBERS_CHUNK]
         aliases = " ".join(
-            f"pr{n}: pullRequest(number: {n}) {{ {PR_FIELDS} }}" for n in chunk
+            f"pr{n}: pullRequest(number: {n}) {{ {OPEN_PR_FIELDS} }}" for n in chunk
         )
         query = (
             "query($owner: String!, $name: String!) { "
@@ -1298,9 +1423,10 @@ def run_search(
     """
     found: list[tuple[str, dict[str, Any]]] = []
     cursor: str | None = None
+    opened = STATE_QUALIFIERS["open"] in query.split()
     while True:
         data = client.graphql(
-            SEARCH_QUERY,
+            search_prs_query(OPEN_PR_FIELDS if opened else PR_FIELDS),
             {"q": query, "first": 1 if probe else SEARCH_PAGE, "cursor": cursor},
         )
         result = data.get("search") or {}
@@ -1797,6 +1923,21 @@ def sort_rows(rows: list[Row], field: str, reverse: bool) -> list[Row]:
         "status": lambda r: (r.pr["status"], r.repo.lower(), r.pr["number"]),
         "state": lambda r: (r.pr["state"], r.repo.lower(), r.pr["number"]),
         "mergeable": lambda r: (r.pr["mergeable"], r.repo.lower(), r.pr["number"]),
+        # Behind first, then unknown, then the others
+        "behind": lambda r: (
+            {"behind": 0, "?": 1}.get(behind_text(r.pr), 2),
+            r.repo.lower(),
+            r.pr["number"],
+        ),
+        # Most failed first, then most running, then most passed; unknown
+        # and without checks last
+        "checks": lambda r: (
+            (0, -r.pr["checks"][1], -r.pr["checks"][2], -r.pr["checks"][0])
+            if r.pr["state"] == "open" and r.pr.get("checks")
+            else (1, 0, 0, 0),
+            r.repo.lower(),
+            r.pr["number"],
+        ),
     }
     return sorted(rows, key=keys[field], reverse=reverse)
 
@@ -1812,6 +1953,7 @@ MERGEABLE_COLORS = {
     "unknown": COLOR_YELLOW,
 }
 STATE_COLORS = {"open": COLOR_GREEN, "merged": COLOR_BLUE, "closed": COLOR_RED}
+BEHIND_COLORS = {"behind": COLOR_YELLOW, "": ""}
 
 
 # Table drawing: the sort arrows (ascending, descending) and the line under the
@@ -1859,6 +2001,8 @@ def render_table(
         ("STATE", lambda r: r.pr["state"], STATE_COLORS),
         ("STATUS", lambda r: r.pr["status"] or "none", STATUS_COLORS),
         ("MERGEABLE", lambda r: r.pr["mergeable"] or "?", MERGEABLE_COLORS),
+        ("BEHIND", lambda r: behind_text(r.pr), BEHIND_COLORS),
+        ("CHECKS", lambda r: checks_text(r.pr), None),
         ("AGE", lambda r: format_age(r.pr["created_at"]), None),
     ]
     columns = [c for c in columns if c[0].lower() not in hidden]
@@ -1888,12 +2032,16 @@ def render_table(
     for row, cell in zip(rows, cells, strict=True):
         parts = []
         for (name, _, palette), w, text in zip(columns, widths, cell, strict=True):
+            if name == "CHECKS":
+                parts.append(checks_cell(row.pr, w))
+                continue
             color = ""
             if palette is not None:
                 raw = {
                     "STATE": row.pr["state"],
                     "STATUS": row.pr["status"],
                     "MERGEABLE": row.pr["mergeable"],
+                    "BEHIND": behind_text(row.pr),
                 }[name]
                 color = palette.get(raw, COLOR_DIM)
             parts.append(paint(f"{text:<{w}}", color))
@@ -2593,16 +2741,27 @@ def report_problem(ctx: Context) -> None:
     )
 
 
+def shown_columns(args: argparse.Namespace) -> set[str]:
+    """The OPTIONAL_COLUMNS the settings show."""
+    return {
+        column
+        for column, dest in OPTIONAL_COLUMNS.items()
+        if getattr(args, dest, False)
+    }
+
+
 def fixed_columns(
     author: str | None,
     states: Sequence[str],
     status: str | None,
     mergeable: str | None,
+    optional: Collection[str] = (),
 ) -> tuple[set[str], list[str]]:
-    """The columns whose value the filters fix, to be left out of the table,
-    and the filters that fix them as `name=value` texts."""
+    """The columns whose value the filters fix, to be left out of the table
+    (and the OPTIONAL_COLUMNS not in `optional`), and the filters that fix them as
+    `name=value` texts."""
     fixed: list[str] = []
-    hidden: set[str] = set()
+    hidden: set[str] = set(OPTIONAL_COLUMNS) - set(optional)
     if author:
         hidden.add("author")
         fixed.append(f"author={author}")
@@ -2631,7 +2790,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     failed = int(bool(ctx.problem) and args.update in ("quick", "full"))
     rows = sort_rows(rows, args.sort, args.reverse)
 
-    hidden, fixed = fixed_columns(author, states, args.status, args.mergeable)
+    hidden, fixed = fixed_columns(
+        author, states, args.status, args.mergeable, shown_columns(args)
+    )
     if fixed:
         print(paint(f"Filters: {', '.join(fixed)}", COLOR_DIM))
     if not rows:
@@ -2940,6 +3101,8 @@ SESSION_SETTINGS = {
     "no_input": ("no-input", 0),
     "workers": ("workers", 1),
     "log_level": ("log-level", 0),
+    "show_behind": ("show-behind", 0),
+    "show_checks": ("show-checks", 0),
 }
 PREVIEW_BODY_LINES = 60
 PREVIEW_FILES = 100
@@ -3056,10 +3219,12 @@ def cycle(values: Sequence[str], current: str) -> str:
     return values[(index + 1) % len(values)]
 
 
-def change_view(view: View, action: str) -> View:
-    """The view after a view key was pressed."""
+def change_view(view: View, action: str, optional: Collection[str] = ()) -> View:
+    """The view after a view key was pressed; the sort key skips the
+    columns that are not shown (the OPTIONAL_COLUMNS not in `optional`)."""
     if action == "sort":
-        return dataclasses.replace(view, sort=cycle(SORT_FIELDS, view.sort))
+        fields = [f for f in SORT_FIELDS if f not in OPTIONAL_COLUMNS or f in optional]
+        return dataclasses.replace(view, sort=cycle(fields, view.sort))
     if action == "reverse":
         return dataclasses.replace(view, reverse=not view.reverse)
     if action == "ready":
@@ -3268,6 +3433,7 @@ def render_picker(
     message: str = "",
     save_view: bool = False,
     settings: dict[str, Any] | None = None,
+    optional: Collection[str] = (),
 ) -> tuple[list[str], str]:
     """
     The picker lines (`repo#number<TAB>url<TAB>table row`; fzf shows the
@@ -3280,6 +3446,7 @@ def render_picker(
         view.states(),
         "approved" if view.ready else view.status,
         "mergeable" if view.ready else view.mergeable,
+        optional,
     )
     updated = ctx.cache.get("updated_at") or ""
     age = f"cache updated {format_age(updated)} ago" if updated else "cache empty"
@@ -3420,6 +3587,7 @@ def write_picker(
         message,
         session.save_view,
         session.settings,
+        shown_columns(args),
     )
     session.rows_file.write_text("".join(f"{line}\n" for line in lines), "utf-8")
     session.header_file.write_text(header, "utf-8")
@@ -4398,12 +4566,14 @@ PREVIEW_QUERY = (
     "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
     "number title url state isDraft createdAt updatedAt author { login } "
     "baseRefName headRefName reviewDecision mergeable mergeStateStatus "
-    "additions deletions changedFiles body "
+    "viewerCanUpdateBranch additions deletions changedFiles body "
     "reviewRequests(first: 20) { nodes { requestedReviewer { "
     "... on User { login } ... on Team { name } } } } "
     "latestReviews(first: 20) { nodes { author { login } state } } "
     "commits(last: 1) { nodes { commit { statusCheckRollup { state "
-    "contexts(first: 50) { nodes { "
+    "contexts(first: 50) { totalCount "
+    "checkRunCountsByState { state count } "
+    "statusContextCountsByState { state count } nodes { "
     "... on CheckRun { name conclusion status } "
     "... on StatusContext { context state } } } } } } } "
     f"files(first: {PREVIEW_FILES}) {{ nodes {{ path additions deletions }} }} "
@@ -4451,6 +4621,22 @@ def render_preview(node: dict[str, Any]) -> list[str]:
             f"Mergeable  {low(node.get('mergeable')) or '?'} "
             f"(merge state: {low(node.get('mergeStateStatus')) or '?'})"
         ),
+        *(
+            [
+                "Behind     "
+                + (
+                    paint(
+                        f"yes, behind {node.get('baseRefName')} (GitHub offers "
+                        "Update branch)",
+                        COLOR_YELLOW,
+                    )
+                    if node.get("viewerCanUpdateBranch")
+                    else paint("no Update branch offered by GitHub", COLOR_DIM)
+                )
+            ]
+            if low(node.get("state")) == "open"
+            else []
+        ),
         (
             f"Changes    +{node.get('additions', 0)} -{node.get('deletions', 0)} "
             f"in {node.get('changedFiles', 0)} file(s)"
@@ -4474,16 +4660,25 @@ def render_preview(node: dict[str, Any]) -> list[str]:
     ) or {}
     if rollup:
         overall = low(rollup.get("state"))
-        lines += [
-            "",
-            f"{paint('Checks', COLOR_BOLD)} {paint(overall, CHECK_COLORS.get(overall, ''))}",
-        ]
-        for check in (rollup.get("contexts") or {}).get("nodes") or []:
+        counts = checks_field({"state": "OPEN", "commits": node.get("commits")})
+        summary = ""
+        if counts.get("checks"):
+            pr = {"state": "open", "checks": counts["checks"]}
+            legend = "(passed/failed/running)" if pr["checks"][2] else "(passed/failed)"
+            summary = f" {checks_cell(pr, 0)} {paint(legend, COLOR_DIM)}"
+        heading = paint("Checks", COLOR_BOLD)
+        result = paint(overall, CHECK_COLORS.get(overall, ""))
+        lines += ["", f"{heading} {result}{summary}"]
+        contexts = rollup.get("contexts") or {}
+        for check in contexts.get("nodes") or []:
             name = check.get("name") or check.get("context") or "?"
             result = low(
                 check.get("conclusion") or check.get("status") or check.get("state")
             )
             lines.append(f"  {paint(result, CHECK_COLORS.get(result, ''))}  {name}")
+        listed = len(contexts.get("nodes") or [])
+        if (contexts.get("totalCount") or 0) > listed:
+            lines.append(f"  ... and {contexts['totalCount'] - listed} more")
     files = (node.get("files") or {}).get("nodes") or []
     if files:
         lines += ["", paint("Files", COLOR_BOLD)]
@@ -4592,7 +4787,9 @@ def manage_helper(argv: Sequence[str]) -> int:
         return 0
     if action in ("show", "view", "save-view"):
         if action == "view":
-            session.view = change_view(session.view, rest[0] if rest else "")
+            session.view = change_view(
+                session.view, rest[0] if rest else "", shown_columns(args)
+            )
             session.message = ""
         elif action == "save-view":
             session.save_view = not session.save_view
@@ -4742,6 +4939,37 @@ class HelpParser(argparse.ArgumentParser):
         if message and stream_colored(stream, HELP_MODE[0]):
             message = colorize_help(message)
         super()._print_message(message, file)
+
+
+def add_show_checks(
+    parser: argparse.ArgumentParser | argparse._ArgumentGroup,
+) -> None:
+    """--show-checks and --no-show-checks (list and manage)."""
+    add_toggle(
+        parser,
+        ("--show-checks",),
+        "show_checks",
+        "Show the CHECKS column: the CI checks of the latest commit of open pull "
+        "requests as passed/failed, with /running while some run; manage also "
+        "sorts by it then (env: PR_MANAGER_SHOW_CHECKS, default: false)",
+        "--no-show-checks",
+    )
+
+
+def add_show_behind(
+    parser: argparse.ArgumentParser | argparse._ArgumentGroup,
+) -> None:
+    """--show-behind and --no-show-behind (list and manage)."""
+    add_toggle(
+        parser,
+        ("--show-behind",),
+        "show_behind",
+        "Show the BEHIND column after MERGEABLE: open pull requests whose branch "
+        "is behind its base, as far as GitHub tells (it cannot tell for forks "
+        "that do not allow edits by maintainers); manage also sorts by it then "
+        "(env: PR_MANAGER_SHOW_BEHIND, default: false)",
+        "--no-show-behind",
+    )
 
 
 def add_toggle(
@@ -5036,7 +5264,8 @@ def build_parser(
             "  %(prog)s config   # settings and where each one comes from\n\n"
             "Settings are taken from the command line, then from environment variables "
             "(PR_MANAGER_COLOR, _CONFIG, _ORG, _CACHE_FILE, _WORKERS, _DELAY, "
-            "_NO_INPUT, _IGNORE_CASE, _SAVE_VIEW, _INFO_MODE, _ALLOW_MERGE_READY, "
+            "_NO_INPUT, _IGNORE_CASE, _SAVE_VIEW, _SHOW_BEHIND, _SHOW_CHECKS, _INFO_MODE, "
+            "_ALLOW_MERGE_READY, "
             "_KEY_<ACTION>), "
             "then from the config file (KEY=VALUE lines using the same names), then "
             f"built-in defaults. The token is read from -K/--token-file, "
@@ -5150,11 +5379,17 @@ def build_parser(
         "--sort",
         choices=SORT_FIELDS,
         default="repo",
-        help="Sort by this column (default: repo; age ascending is newest first)",
+        help=(
+            "Sort by this column (default: repo; age ascending is newest first, "
+            "behind puts the ones behind their base first, checks the ones with "
+            "the most failed checks)"
+        ),
     )
     shown.add_argument(
         "-R", "--reverse", action="store_true", help="Reverse the sort order"
     )
+    add_show_behind(shown)
+    add_show_checks(shown)
 
     merge = add_command(
         "merge",
@@ -5245,6 +5480,8 @@ def build_parser(
         default=None,
         help="Sort by this column (default: repo)",
     )
+    add_show_behind(viewing)
+    add_show_checks(viewing)
     viewing.add_argument(
         "-R",
         "--reverse",

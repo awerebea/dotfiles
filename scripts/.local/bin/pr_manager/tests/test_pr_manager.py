@@ -70,12 +70,30 @@ def node(number: int, title: str = "Fix", **fields: Any) -> dict[str, Any]:
     return base
 
 
+def rollup(**counts: int) -> dict[str, Any]:
+    """The commits field of a node with check run counts by state (a name
+    ending in _STATUS is a commit status state)."""
+    runs = [
+        {"state": state, "count": n}
+        for state, n in counts.items()
+        if not state.endswith("_STATUS")
+    ]
+    statuses = [
+        {"state": state.removesuffix("_STATUS"), "count": n}
+        for state, n in counts.items()
+        if state.endswith("_STATUS")
+    ]
+    contexts = {"checkRunCountsByState": runs, "statusContextCountsByState": statuses}
+    return {"nodes": [{"commit": {"statusCheckRollup": {"contexts": contexts}}}]}
+
+
 class FakeClient:
     """Stands in for pm.Client: serves repositories and pull requests from
     memory and records what it was asked to do."""
 
     def __init__(self) -> None:
         self.repos: dict[str, list[dict[str, Any]]] = {}
+        self.asked_without_checks = 0
         self.archived: set[str] = set()
         self.fail: set[str] = set()
         self.calls: list[tuple[str, str]] = []
@@ -109,6 +127,34 @@ class FakeClient:
         return {}
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        result = self.answer(query, variables)
+        if "statusCheckRollup" not in query:
+            # Like GitHub: the checks only when the query asks for them
+            self.asked_without_checks += 1
+            text = json.dumps(result)
+            result = json.loads(text)
+            for connection in self.connections(result):
+                for item in connection:
+                    if isinstance(item, dict):
+                        item.pop("commits", None)
+        return result
+
+    @staticmethod
+    def connections(result: dict[str, Any]) -> list[list[Any]]:
+        """The lists of pull request nodes in an answer, and single nodes."""
+        found: list[list[Any]] = []
+        repository = result.get("repository") or {}
+        for value in repository.values():
+            if isinstance(value, dict) and "nodes" in value:
+                found.append(value["nodes"])
+            elif isinstance(value, dict):
+                found.append([value])
+        search = result.get("search") or {}
+        if "nodes" in search:
+            found.append(search["nodes"])
+        return found
+
+    def answer(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         self.check_up()
         if query.startswith("mutation"):
             name = re.search(r"\{ (\w+)\(", query)
@@ -635,6 +681,133 @@ class ListTests(IsolatedTestCase):
         self.assertNotIn("STATUS", header)
         self.assertNotIn("MERGEABLE", header)
         self.assertIn("Third", out)
+
+    def table_header(self, out: str) -> str:
+        return next(line for line in out.splitlines() if line.startswith("REPO"))
+
+    def test_behind_is_kept_for_open_pull_requests(self) -> None:
+        self.client.repos["web"].append(node(4, "Old base", viewerCanUpdateBranch=True))
+        self.client.repos["web"].append(
+            node(5, "Merged", state="MERGED", viewerCanUpdateBranch=True)
+        )
+        run_main("sync", "-s", "open,merged")
+        prs = {pr["number"]: pr for pr in self.cache()["repos"]["web"]["prs"]}
+        self.assertEqual((prs[3]["behind"], prs[4]["behind"]), (False, True))
+        self.assertNotIn("behind", prs[5])  # only open ones
+
+    def test_behind_column_is_hidden_unless_asked_for(self) -> None:
+        self.client.repos["web"].append(node(4, "Old base", viewerCanUpdateBranch=True))
+        run_main("list")
+        _, out, _ = run_main("list", "-x", "-C", "never")
+        self.assertNotIn("BEHIND", self.table_header(out))
+        for how in ("flag", "env", "config"):
+            argv = ["list", "-x", "-C", "never"]
+            if how == "flag":
+                argv.append("--show-behind")
+            elif how == "env":
+                os.environ["PR_MANAGER_SHOW_BEHIND"] = "true"
+            else:
+                del os.environ["PR_MANAGER_SHOW_BEHIND"]
+                config = self.tmp / "behind.conf"
+                config.write_text("PR_MANAGER_SHOW_BEHIND=true\n", encoding="utf-8")
+                argv[1:1] = ["-c", str(config)]
+            _, out, err = run_main(*argv)
+            header = self.table_header(out)
+            # right after MERGEABLE
+            self.assertRegex(header, r"MERGEABLE +BEHIND +AGE", f"{how}: {err}")
+            row = next(line for line in out.splitlines() if "Old base" in line)
+            self.assertRegex(row, r"mergeable +behind +\S+ +Old base")
+            row = next(line for line in out.splitlines() if "First" in line)
+            self.assertNotIn("behind", row)
+        _, out, _ = run_main("list", "-x", "--no-show-behind", "-C", "never")
+        self.assertNotIn("BEHIND", self.table_header(out))
+
+    def test_behind_is_unknown_for_entries_cached_before(self) -> None:
+        run_main("list")
+        cache = self.cache()
+        for pr in cache["repos"]["api"]["prs"]:
+            pr.pop("behind", None)
+        self.cache_file.write_text(json.dumps(cache), encoding="utf-8")
+        _, out, _ = run_main("list", "-x", "--show-behind", "-C", "never")
+        row = next(line for line in out.splitlines() if "First" in line)
+        self.assertRegex(row, r"mergeable +\? +\S+ +First")
+
+    def test_sort_by_behind_puts_them_first(self) -> None:
+        self.client.repos["web"].append(node(4, "Old base", viewerCanUpdateBranch=True))
+        run_main("list")
+        _, out, _ = run_main("list", "-x", "-o", "behind", "-C", "never")
+        self.assertLess(out.index("Old base"), out.index("First"))
+
+    def test_checks_are_counted_for_open_pull_requests(self) -> None:
+        self.client.repos["web"] += [
+            node(4, "Red", commits=rollup(SUCCESS=5, FAILURE=2, SKIPPED=4)),
+            node(5, "Busy", commits=rollup(SUCCESS=1, IN_PROGRESS=2, PENDING_STATUS=1)),
+            node(
+                6, "None", commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}
+            ),
+            node(7, "Cut", commits=rollup(CANCELLED=1, TIMED_OUT=1, ERROR_STATUS=1)),
+            node(8, "Done", state="MERGED", commits=rollup(SUCCESS=3)),
+        ]
+        run_main("sync", "-s", "open")
+        prs = {pr["number"]: pr for pr in self.cache()["repos"]["web"]["prs"]}
+        self.assertEqual(prs[4]["checks"], [5, 2, 0])  # skipped not counted
+        self.assertEqual(prs[5]["checks"], [1, 0, 3])  # with a pending status
+        self.assertEqual(prs[6]["checks"], [])
+        self.assertEqual(prs[7]["checks"], [0, 3, 0])  # cancelled counts as failed
+        # a scan that also reads closed and merged ones asks for no checks
+        self.client.asked_without_checks = 0
+        run_main("sync", "-s", "open,merged")
+        self.assertGreater(self.client.asked_without_checks, 0)
+        prs = {pr["number"]: pr for pr in self.cache()["repos"]["web"]["prs"]}
+        self.assertNotIn("checks", prs[4])
+        self.assertNotIn("checks", prs[8])
+        # a refresh by number reads them again, for open ones only
+        run_main("list", "-r", "web", "-s", "open,merged")
+        prs = {pr["number"]: pr for pr in self.cache()["repos"]["web"]["prs"]}
+        self.assertEqual(prs[4]["checks"], [5, 2, 0])
+        self.assertNotIn("checks", prs[8])
+
+    def test_checks_column(self) -> None:
+        self.client.repos["web"] += [
+            node(4, "Red", commits=rollup(SUCCESS=5, FAILURE=2)),
+            node(5, "Busy", commits=rollup(SUCCESS=1, QUEUED=3)),
+            node(
+                6, "None", commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}
+            ),
+        ]
+        run_main("sync", "-s", "open")
+        _, out, _ = run_main("list", "-x", "-A", "-C", "never")
+        self.assertNotIn("CHECKS", self.table_header(out))
+        _, out, _ = run_main("list", "-x", "-A", "-C", "never", "--show-checks")
+        self.assertRegex(self.table_header(out), r"MERGEABLE +CHECKS +AGE")
+        rows = {
+            line.split()[1]: line for line in out.splitlines() if line.startswith("web")
+        }
+        self.assertRegex(rows["4"], r"mergeable +5/2 +\S+ +Red")
+        self.assertRegex(rows["5"], r"mergeable +1/0/3 +\S+ +Busy")
+        self.assertRegex(rows["6"], r"mergeable +\S+ +None")  # empty cell
+        # after BEHIND when both are shown
+        _, out, _ = run_main(
+            "list", "-x", "-A", "-C", "never", "--show-checks", "--show-behind"
+        )
+        self.assertRegex(self.table_header(out), r"MERGEABLE +BEHIND +CHECKS +AGE")
+        # the most failed first, then the most running
+        _, out, _ = run_main("list", "-x", "-A", "-C", "never", "-o", "checks")
+        self.assertLess(out.index("Red"), out.index("Busy"))
+        self.assertLess(out.index("Busy"), out.index("None"))
+
+    def test_checks_colors(self) -> None:
+        green, red, yellow = pm.COLOR_GREEN, pm.COLOR_RED, pm.COLOR_YELLOW
+        dim, reset = pm.COLOR_DIM, pm.COLOR_RESET
+        pr = {"state": "open", "checks": [5, 2, 0]}
+        with mock.patch.object(pm.COLOR, "stdout", True):
+            self.assertEqual(pm.checks_cell(pr, 6), f"{green}5{reset}/{red}2{reset}   ")
+            pr["checks"] = [9, 0, 1]
+            self.assertEqual(
+                pm.checks_cell(pr, 5),
+                f"{green}9{reset}/{dim}0{reset}/{yellow}1{reset}",
+            )
+            self.assertEqual(pm.checks_cell({"state": "open"}, 3), f"{dim}?  {reset}")
 
     def test_sort_and_reverse(self) -> None:
         run_main("list")
@@ -2251,6 +2424,36 @@ class ManageTests(IsolatedTestCase):
         self.assertIn("Hello & bye", lines)
         self.assertNotIn("hidden", lines)
 
+    def test_info_shows_behind_and_check_counts(self) -> None:
+        commits = rollup(SUCCESS=11, FAILURE=1, IN_PROGRESS=1)
+        contexts = commits["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+        contexts.update(
+            totalCount=13, nodes=[{"name": "test", "conclusion": "FAILURE"}]
+        )
+        commits["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "FAILURE"
+        base = {"number": 7, "title": "Bump", "state": "OPEN", "baseRefName": "main"}
+        lines = "\n".join(
+            pm.render_preview(
+                {**base, "viewerCanUpdateBranch": True, "commits": commits}
+            )
+        )
+        self.assertIn(
+            "Behind     yes, behind main (GitHub offers Update branch)", lines
+        )
+        self.assertIn("Checks failure 11/1/1 (passed/failed/running)", lines)
+        self.assertIn("failure  test", lines)
+        self.assertIn("... and 12 more", lines)
+        done = rollup(SUCCESS=3, FAILURE=1)
+        lines = "\n".join(pm.render_preview({**base, "commits": done}))
+        self.assertIn(" 3/1 (passed/failed)", lines)
+        lines = "\n".join(pm.render_preview(base))
+        self.assertIn("Behind     no Update branch offered by GitHub", lines)
+        self.assertNotIn("Checks", lines)
+        # merged or closed ones are not behind anything that matters
+        self.assertNotIn(
+            "Behind", "\n".join(pm.render_preview({**base, "state": "MERGED"}))
+        )
+
     def test_keys_can_be_changed_swapped_and_turned_off(self) -> None:
         os.environ["PR_MANAGER_KEY_OPEN"] = "ctrl-o"
         os.environ["PR_MANAGER_KEY_INFO"] = "enter"
@@ -2428,6 +2631,44 @@ class ManageTests(IsolatedTestCase):
         self.assertNotIn("\033[", printed)  # stdout is not a terminal
         os.environ["PR_MANAGER_KEY_PRINT"] = ""
         self.assertEqual(self.manage()[3].bind("alt-p"), "")
+
+    def test_sort_cycle_includes_optional_columns_only_when_shown(self) -> None:
+        view = pm.View(sort="mergeable")
+        self.assertEqual(pm.change_view(view, "sort").sort, "repo")
+        self.assertEqual(pm.change_view(view, "sort", {"behind"}).sort, "behind")
+        self.assertEqual(pm.change_view(view, "sort", {"checks"}).sort, "checks")
+        both = {"behind", "checks"}
+        self.assertEqual(
+            pm.change_view(pm.View(sort="behind"), "sort", both).sort, "checks"
+        )
+        self.assertEqual(
+            pm.change_view(pm.View(sort="checks"), "sort", both).sort, "repo"
+        )
+
+    def test_checks_column_in_manage_and_its_switch(self) -> None:
+        picker, shown = self.settings_session(
+            answers=["show_checks", ""], then=(("view", "sort"),) * 6
+        )
+        self.assertRegex(shown[0][5], r"^show_checks\tshow-checks +off +default$")
+        header = picker.headers[0]
+        self.assertIn("Session: show-checks=on", header)
+        self.assertRegex(header, r"MERGEABLE +CHECKS")
+        self.assertIn("sort=checks", picker.headers[-1])
+
+    def test_behind_column_in_manage_and_its_switch(self) -> None:
+        _, _, _, picker = self.manage()
+        self.assertNotIn("BEHIND", self.option(picker, "header"))
+        picker, shown = self.settings_session(
+            answers=["show_behind", ""], then=(("view", "sort"),) * 6
+        )
+        self.assertRegex(shown[0][4], r"^show_behind\tshow-behind +off +default$")
+        header = picker.headers[0]
+        self.assertIn("Session: show-behind=on", header)
+        self.assertRegex(header, r"MERGEABLE +BEHIND")
+        # the sort key reaches the column while it is shown
+        self.assertIn("sort=behind", picker.headers[-1])
+        _, _, _, picker = self.manage("--show-behind", actions=(("view", "sort"),))
+        self.assertRegex(self.option(picker, "header"), r"MERGEABLE +BEHIND")
 
     def test_sort_arrow_of_the_view_is_green(self) -> None:
         with mock.patch.object(pm.COLOR, "stdout", True):
