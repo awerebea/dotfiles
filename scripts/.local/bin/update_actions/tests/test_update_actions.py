@@ -198,7 +198,7 @@ class CommandLineTest(Base):
             with self.subTest(args=args):
                 r = self.run_main(*args)
                 self.assertEqual(r.code, 0)
-                self.assertEqual(r.out, "update-actions 3.1.0\n")
+                self.assertEqual(r.out, "update-actions 3.2.0\n")
 
     def test_help(self) -> None:
         for args in (["help"], ["-h"], ["list", "--help"], ["update", "-h"]):
@@ -283,7 +283,7 @@ class CommandLineTest(Base):
             text=True,
             check=False,
         )
-        self.assertEqual(r.stdout, "update-actions 3.1.0\n")
+        self.assertEqual(r.stdout, "update-actions 3.2.0\n")
 
 
 class RewriteTest(Base):
@@ -892,6 +892,190 @@ class OutputTest(Base):
         self.assertLess(first, warning)
         self.assertIn("\r\033[K", text[first:warning])
         self.assertIn("actions checked", text[warning:])
+
+
+class ConfigReportTest(Base):
+    @staticmethod
+    def rows(out: str, section: str = "Settings") -> dict[str, tuple[str, str]]:
+        """KEY -> (value, source) of a section of the report."""
+        rows: dict[str, tuple[str, str]] = {}
+        lines = out.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(section))
+        for line in lines[start + 1 :]:
+            if not line.strip():
+                break
+            key, value, source = line.split(None, 2)
+            rows[key] = (value, source)
+        return rows
+
+    def test_config_shows_every_setting_and_source(self) -> None:
+        self.write_config("# comment\nUPDATE_ACTIONS_CACHE=true\n\nUPDATE_ACTIONS_CACHE_TTL=12h\n")
+        r = self.run_main("config", "--color", "never", env={"UPDATE_ACTIONS_EXTRA": "a/b"})
+        self.assertEqual(r.code, 0, r.err)
+        self.assertTrue(r.out.startswith("update-actions 3.2.0\n"))
+        self.assertIn(f"Config file: {self.config} (found)", r.out)
+        rows = self.rows(r.out)
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(
+            rows["UPDATE_ACTIONS_CACHE"], ("true", "config file (update-actions.conf:2)")
+        )
+        self.assertEqual(
+            rows["UPDATE_ACTIONS_CACHE_TTL"], ("12h", "config file (update-actions.conf:4)")
+        )
+        self.assertEqual(rows["UPDATE_ACTIONS_EXTRA"], ("a/b", "environment"))
+        self.assertEqual(rows["UPDATE_ACTIONS_COLOR"], ("never", "command line (--color)"))
+        self.assertEqual(rows["UPDATE_ACTIONS_LOG_LEVEL"], ("warning", "default"))
+        self.assertEqual(rows["UPDATE_ACTIONS_CACHE_FILE"][0], str(self.cache))
+        runtime = r.out.split("Runtime\n", 1)[1]
+        for name in ("python", "git", "token", "cache", "actions"):
+            self.assertIn(f"  {name}", runtime)
+        self.assertIn("22 tracked (21 built-in, 1 extra)", runtime)
+        self.assertIn("(not found)", runtime)
+        self.assertEqual(self.calls(), [])
+
+    def test_show_config_per_command(self) -> None:
+        expected = {
+            "update": {
+                "CACHE",
+                "CACHE_TTL",
+                "CACHE_FILE",
+                "EXTRA",
+                "LOG_LEVEL",
+                "COLOR",
+                "API_URL",
+            },
+            "fetch": {"CACHE_FILE", "EXTRA", "LOG_LEVEL", "COLOR", "API_URL"},
+            "list": {"CACHE_TTL", "CACHE_FILE", "EXTRA", "LOG_LEVEL", "COLOR"},
+        }
+        for command, keys in expected.items():
+            with self.subTest(command=command):
+                r = self.run_main(command, "--show-config")
+                self.assertEqual(r.code, 0, r.err)
+                self.assertIn(f"Settings ({command})", r.out)
+                found = {key.removeprefix("UPDATE_ACTIONS_") for key in self.rows(r.out)}
+                self.assertEqual(found, keys)
+                self.assertEqual("  token" in r.out, command != "list")
+                self.assertEqual("Paths" in r.out, command == "update")
+        self.assertEqual(self.calls(), [])
+
+    def test_show_config_changes_nothing(self) -> None:
+        wf = self.workflow("- uses: actions/checkout@v1\n")
+        r = self.run_main("update", "-l", "-T", "1d", "--show-config", str(self.repo))
+        self.assertEqual(r.code, 0, r.err)
+        rows = self.rows(r.out)
+        self.assertEqual(rows["UPDATE_ACTIONS_CACHE"], ("true", "command line (-l/--cache)"))
+        self.assertEqual(rows["UPDATE_ACTIONS_CACHE_TTL"], ("1d", "command line (-T/--cache-ttl)"))
+        self.assertEqual(wf.read_text(), "- uses: actions/checkout@v1\n")
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(self.calls(), [])
+        r = self.run_main("update", "--no-cache", "--show-config", str(self.repo))
+        self.assertEqual(
+            self.rows(r.out)["UPDATE_ACTIONS_CACHE"], ("false", "command line (--no-cache)")
+        )
+
+    def test_invalid_values_are_shown_not_fatal(self) -> None:
+        self.write_config("UPDATE_ACTIONS_COLOR=pink\n")
+        r = self.run_main(
+            "config",
+            env={"UPDATE_ACTIONS_CACHE_TTL": "5x", "UPDATE_ACTIONS_EXTRA": "bad"},
+        )
+        self.assertEqual(r.code, 0, r.err)
+        rows = self.rows(r.out)
+        self.assertEqual(rows["UPDATE_ACTIONS_CACHE_TTL"][0], "5x")
+        self.assertIn(
+            "environment; Invalid value for the cache TTL", rows["UPDATE_ACTIONS_CACHE_TTL"][1]
+        )
+        self.assertIn("Invalid action name: 'bad'", rows["UPDATE_ACTIONS_EXTRA"][1])
+        self.assertIn(
+            "config file (update-actions.conf:1); Invalid value: 'pink'",
+            rows["UPDATE_ACTIONS_COLOR"][1],
+        )
+        self.assertIn("21 tracked (21 built-in, 0 extra)", r.out)
+
+    def test_verbose_raises_log_level(self) -> None:
+        r = self.run_main("list", "--show-config", "-v")
+        self.assertEqual(
+            self.rows(r.out)["UPDATE_ACTIONS_LOG_LEVEL"], ("info", "default, raised to info by -v")
+        )
+        r = self.run_main("list", "--show-config", "-v", "-L", "debug")
+        self.assertEqual(
+            self.rows(r.out)["UPDATE_ACTIONS_LOG_LEVEL"], ("debug", "command line (-L/--log-level)")
+        )
+
+    def test_token_source_never_the_token(self) -> None:
+        pat = self.tmp / "pat"
+        pat.write_text("secret-file")
+        cases = [
+            ({}, ("-t", "secret-cli"), "command line (-t/--token, deprecated)"),
+            ({}, ("-K", "-"), "command line (-K/--token-file, stdin)"),
+            ({}, ("-K", str(pat)), f"command line (-K/--token-file {pat} (readable))"),
+            ({"FILE__GITHUB_PAT": str(self.tmp / "nope")}, (), "(not readable)"),
+            ({"GITHUB_PAT": "secret-env"}, (), "environment (GITHUB_PAT)"),
+            ({"GITHUB_TOKEN": "secret-legacy"}, (), "environment, fallback (GITHUB_TOKEN)"),
+            ({}, (), "not set: the API is used anonymously"),
+        ]
+        for env, args, expected in cases:
+            with self.subTest(expected=expected):
+                r = self.run_main("fetch", "--show-config", *args, env=env)
+                self.assertEqual(r.code, 0, r.err)
+                self.assertIn(expected, r.out)
+                self.assertNotIn("secret-", r.out + r.err)
+        self.write_config("\nFILE__GITHUB_PAT=~/pat\n")
+        (self.home / "pat").write_text("secret-cfg")
+        r = self.run_main("config")
+        self.assertIn(
+            "config file (update-actions.conf:2, FILE__GITHUB_PAT): "
+            f"{self.home / 'pat'} (readable)",
+            r.out,
+        )
+
+    def test_paths_section(self) -> None:
+        self.workflow("- uses: actions/checkout@v1\n")
+        single = self.tmp / "one.yml"
+        single.write_text("")
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        r = self.run_main(
+            "update",
+            "--show-config",
+            str(self.repo),
+            str(self.repo / ".github"),
+            str(single),
+            str(plain),
+            str(self.tmp / "nope"),
+            env={"PATH": str(self.tmp / "no-bin")},
+        )
+        self.assertEqual(r.code, 0, r.err)
+        paths = r.out.split("Paths\n", 1)[1]
+        self.assertIn(f"{self.repo}  ", paths)
+        self.assertIn(f"{self.repo} (1 file)", paths)
+        self.assertIn(f"{single}", paths)
+        self.assertRegex(paths, rf"{single}\s+file")
+        self.assertIn("git is needed", paths)
+        self.assertIn("error: does not exist", paths)
+        self.assertIn("git      not found", r.out)
+
+    def test_config_errors_and_usage(self) -> None:
+        r = self.run_main("config", "-c", str(self.tmp / "missing.conf"))
+        self.assertEqual(r.code, 1)
+        self.assertIn("Config file not found", r.err)
+        self.write_config("UNKNOWN=1\n")
+        r = self.run_main("config")
+        self.assertEqual(r.code, 0)
+        self.assertIn("Warning: Unknown key 'UNKNOWN' on line 1", r.err)
+        for args in (("config", "-n"), ("config", "--show-config"), ("config", "x")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_main(*args).code, 2)
+        self.assertIn("config", self.run_main("help").out)
+
+    def test_colors(self) -> None:
+        r = self.run_main(
+            "config", env={"UPDATE_ACTIONS_CACHE_TTL": "5x", "UPDATE_ACTIONS_COLOR": "always"}
+        )
+        self.assertIn("\033[1mSettings\033[0m", r.out)
+        self.assertIn("\033[0;34menvironment\033[0m", r.out)
+        self.assertIn("\033[0;31menvironment; Invalid", r.out)
+        self.assertNotIn("\033", self.run_main("config").out)
 
 
 if __name__ == "__main__":

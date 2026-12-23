@@ -3,7 +3,7 @@
 A Python CLI (`update-actions`) that updates GitHub Actions in workflow files to their
 latest major versions, and keeps a local cache of those versions that can be fetched and
 inspected without touching any repository. It is the Python port of `update_actions.sh`
-2.3.0 from the DevOps tools repository; the version output is `update-actions 3.1.0`.
+2.3.0 from the DevOps tools repository; the version output is `update-actions 3.2.0`.
 
 ## Install
 
@@ -22,6 +22,7 @@ not one itself (see Paths).
 | `update [PATH...]` | Update the workflow and composite action files of the repositories or single files given as `PATH` (default: `.`). Only the tracked actions those files use are looked up |
 | `fetch [ACTION...]` | Fetch the latest version of every tracked action (or of the ones given) and write the cache, ignoring the TTL, then report what changed (`v6 -> v8`). Changes no repository, like `git fetch`; `update` applies the versions |
 | `list` | Show the tracked actions with their cached version, fetch time and status (`fresh`, `expired`, `not cached`). Makes no API calls |
+| `config` | Show every setting, including those only some commands use, and where it comes from; `--show-config` shows the settings of the command line it is appended to (see Checking the settings) |
 | `version`, `help` | Show the version or the help and exit |
 
 ## Options
@@ -40,6 +41,7 @@ Options go after the command (`update-actions update -n .`).
 | `-L, --log-level LEVEL` | all | `error`, `warning`, `info` or `debug` on stderr | `warning` |
 | `-v, --verbose` | all | Same as `--log-level info` (never lowers a more detailed level) | - |
 | `--color WHEN` | all | `auto`, `always` or `never` (`NO_COLOR` is honored) | `auto` |
+| `--show-config` | update, fetch, list | Show the settings this command line resolves to and where each one comes from, then exit | - |
 | `-h, --help`, `--version` | all | Show the help or the version and exit | - |
 
 GNU conventions: squashed short flags (`-nl`), attached short values (`-T12h`), long values
@@ -178,6 +180,47 @@ UPDATE_ACTIONS_CACHE_TTL=12h
 UPDATE_ACTIONS_EXTRA=my-org/my-action, other-org/other-action
 FILE__GITHUB_PAT=~/.config/pr-manager/github_token
 ```
+
+## Checking the settings
+
+`update-actions config` shows every setting with its value and where it comes from:
+`command line (-T/--cache-ttl)`, `environment`, `config file (update-actions.conf:11)` with
+the line number, or `default`. Append `--show-config` to `update`, `fetch` or `list` to see
+only the settings that command uses, as that exact command line resolves them. Nothing is
+contacted or changed, and `-c/--config` and every other option are taken into account.
+
+```
+update-actions 3.2.0
+Config file: /Users/me/.config/update-actions/update-actions.conf (found)
+
+Settings (update)
+  UPDATE_ACTIONS_CACHE       true                    command line (-l/--cache)
+  UPDATE_ACTIONS_CACHE_TTL   12h                     config file (update-actions.conf:11)
+  UPDATE_ACTIONS_CACHE_FILE  /Users/me/.cache/...    config file (update-actions.conf:14)
+  UPDATE_ACTIONS_EXTRA       (none)                  default
+  UPDATE_ACTIONS_LOG_LEVEL   info                    default, raised to info by -v
+  UPDATE_ACTIONS_COLOR       auto                    default
+  UPDATE_ACTIONS_API_URL     https://api.github.com  default
+
+Runtime
+  python   3.15.3 (/usr/local/bin/python3)
+  git      /opt/homebrew/bin/git
+  token    config file (update-actions.conf:27, FILE__GITHUB_PAT): /Users/me/.config/pr-manager/github_token (readable)
+  cache    /Users/me/.cache/update-actions/versions.json (found, 21 entries)
+  actions  21 tracked (21 built-in, 0 extra)
+
+Paths
+  src/app  /Users/me/repo (3 files)
+  /tmp     error: '/tmp' has no .github/workflows or action.yml and is not in a git repository
+```
+
+- An invalid value does not stop the report: it is shown with the reason, in red, where the
+  command itself would fail.
+- The token is never shown, only where it comes from and, for a token file, whether it can
+  be read. `token` is shown for `update` and `fetch`, `git` and `Paths` (what each `PATH`
+  resolves to, see Paths) for `update`.
+- Settings that are only used by commands (`-l/--cache` belongs to `update`) can be checked
+  on that command with `--show-config`.
 
 ## GitHub token
 

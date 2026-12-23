@@ -27,7 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,7 +36,7 @@ from typing import Any
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -301,6 +301,7 @@ class Style:
     green: str = ""
     yellow: str = ""
     cyan: str = ""
+    blue: str = ""
     reset: str = ""
     arrow: str = "->"
     check: str = ""
@@ -317,6 +318,7 @@ def make_style(color: bool, unicode: bool) -> Style:
         green="\033[0;32m",
         yellow="\033[1;33m",
         cyan="\033[0;36m",
+        blue="\033[0;34m",
         reset="\033[0m",
         **symbols,
     )
@@ -365,6 +367,8 @@ Examples:
   {PROG} fetch -K ~/.config/pr-manager/github_token
   gh auth token | {PROG} fetch -K -
   {PROG} list -T 12h
+  {PROG} config
+  {PROG} update -l src/app --show-config
 """
 
 
@@ -444,6 +448,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="show the version and exit",
     )
 
+    # --show-config, for the commands that do the work (`config` always
+    # shows the settings)
+    show = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    show.add_argument(
+        "--show-config",
+        dest="show_config",
+        action="store_true",
+        help=(
+            "show the settings this command line resolves to and where each one "
+            "comes from, then exit; nothing is contacted or changed"
+        ),
+    )
+
     parser = argparse.ArgumentParser(
         prog=PROG,
         description=(
@@ -464,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     update = commands.add_parser(
         "update",
-        parents=[common],
+        parents=[common, show],
         allow_abbrev=False,
         help="update the workflow files of repositories",
         description=(
@@ -507,7 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
     # repository; `update` applies them
     fetch = commands.add_parser(
         "fetch",
-        parents=[common],
+        parents=[common, show],
         allow_abbrev=False,
         help="fetch the latest versions into the cache",
         description=(
@@ -523,13 +540,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser(
         "list",
-        parents=[common],
+        parents=[common, show],
         allow_abbrev=False,
         help="show the cached versions",
         description=(
             f"{PROG_NAME} {__version__}\n"
             "Show the tracked actions with their cached version, fetch time and\n"
             "whether the entry has expired. Makes no API calls."
+        ),
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    commands.add_parser(
+        "config",
+        parents=[common],
+        allow_abbrev=False,
+        help="show the settings and where each one comes from",
+        description=(
+            f"{PROG_NAME} {__version__}\n"
+            "Show every setting a run would use, including those only some commands\n"
+            "use, and where each one comes from (command line, environment, config\n"
+            "file with its line number, or default), then the token source, the\n"
+            "cache and the tracked actions. Nothing is contacted or changed. Append\n"
+            "--show-config to update, fetch or list to check a whole command line."
         ),
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -574,13 +607,14 @@ def expand_tilde(value: str) -> str:
     return value
 
 
-def load_config(path: Path, explicit: bool) -> dict[str, str]:
+def load_config(path: Path, explicit: bool, lines: dict[str, int] | None = None) -> dict[str, str]:
     """
     Read a KEY=VALUE config file as data (it is never executed).
 
     Blank lines and `#` comments are skipped, an `export ` prefix is allowed,
     one layer of matching quotes is removed, a leading `~/` is expanded and
     unknown keys are warned about. An explicitly given file must exist.
+    `lines`, when given, receives the line number of each known key.
     """
     if not path.exists():
         if explicit:
@@ -608,6 +642,8 @@ def load_config(path: Path, explicit: bool) -> dict[str, str]:
             log.warning("Unknown key '%s' on line %d of %s", key, number, path)
             continue
         config[key] = expand_tilde(value)
+        if lines is not None:
+            lines[key] = number
     return config
 
 
@@ -673,6 +709,15 @@ class Settings:
     config: dict[str, str]
 
 
+def config_location(args: argparse.Namespace) -> tuple[Path, bool]:
+    """The config file and whether it was given explicitly (-c/--config or
+    UPDATE_ACTIONS_CONFIG; an explicit file must exist)."""
+    explicit = args.config or os.environ.get(ENV_CONFIG)
+    if explicit:
+        return Path(expand_tilde(explicit)), True
+    return default_config_path(), False
+
+
 def resolve_settings(args: argparse.Namespace) -> Settings:
     """Read the config file, configure logging and resolve every setting."""
     # The log level is applied before the config file is read (so its
@@ -680,9 +725,8 @@ def resolve_settings(args: argparse.Namespace) -> Settings:
     early = args.log_level or os.environ.get(ENV_LOG_LEVEL) or DEFAULT_LOG_LEVEL
     configure_logging(early if early in LOG_LEVELS else DEFAULT_LOG_LEVEL)
 
-    cli_config = args.config or os.environ.get(ENV_CONFIG)
-    config_file = Path(expand_tilde(cli_config)) if cli_config else default_config_path()
-    config = load_config(config_file, explicit=bool(cli_config))
+    config_file, explicit = config_location(args)
+    config = load_config(config_file, explicit)
 
     level = resolve(args.log_level, ENV_LOG_LEVEL, config, DEFAULT_LOG_LEVEL)
     if level not in LOG_LEVELS:
@@ -1196,6 +1240,265 @@ def rewrite(
 
 
 # --------------------------------------------------------------------------
+# Settings report: the config command and --show-config
+# --------------------------------------------------------------------------
+
+WORK_COMMANDS = ("update", "fetch", "list")
+
+
+def show_bool(raw: str) -> str:
+    return "true" if parse_bool(raw, "this setting") else "false"
+
+
+def show_ttl(raw: str) -> str:
+    return format_duration(parse_duration(raw, "the cache TTL"))
+
+
+def show_text(raw: str) -> str:
+    return expand_tilde(raw) or "(empty)"
+
+
+def show_actions(raw: str) -> str:
+    actions = split_actions([raw])
+    for action in actions:
+        if not ACTION_RE.fullmatch(action):
+            raise AppError(f"Invalid action name: '{action}' (expected OWNER/REPO)")
+    return ", ".join(actions) or "(none)"
+
+
+def show_choice(choices: tuple[str, ...]) -> Callable[[str], str]:
+    def show(raw: str) -> str:
+        if raw not in choices:
+            raise AppError(f"Invalid value: '{raw}' (use {', '.join(choices)})")
+        return raw
+
+    return show
+
+
+@dataclass(frozen=True)
+class Setting:
+    """A setting of the report: its key (environment variable and config file
+    key), command line options, the commands that use it, its default, and
+    how its value is shown (raising AppError when it is invalid)."""
+
+    key: str
+    option: str
+    commands: tuple[str, ...]
+    default: Callable[[], str]
+    show: Callable[[str], str]
+
+
+SETTINGS = (
+    Setting(ENV_CACHE, "-l/--cache, --no-cache", ("update",), lambda: "false", show_bool),
+    Setting(ENV_CACHE_TTL, "-T/--cache-ttl", ("update", "list"), lambda: "0", show_ttl),
+    Setting(ENV_CACHE_FILE, "", WORK_COMMANDS, lambda: str(default_cache_path()), show_text),
+    Setting(ENV_EXTRA, "-a/--action", WORK_COMMANDS, lambda: "", show_actions),
+    Setting(
+        ENV_LOG_LEVEL,
+        "-L/--log-level",
+        WORK_COMMANDS,
+        lambda: DEFAULT_LOG_LEVEL,
+        show_choice(LOG_LEVELS),
+    ),
+    Setting(ENV_COLOR, "--color", WORK_COMMANDS, lambda: "auto", show_choice(COLOR_MODES)),
+    Setting(ENV_API_URL, "", ("update", "fetch"), lambda: DEFAULT_API_URL, show_text),
+)
+
+
+def cli_value(key: str, args: argparse.Namespace) -> str | None:
+    """The value of a setting given on the command line, or None."""
+    if key == ENV_CACHE:
+        cache = getattr(args, "cache", None)
+        return None if cache is None else str(cache).lower()
+    if key == ENV_EXTRA:
+        return ",".join(args.actions) if args.actions else None
+    values = {ENV_CACHE_TTL: args.cache_ttl, ENV_LOG_LEVEL: args.log_level, ENV_COLOR: args.color}
+    value: str | None = values.get(key)
+    return value
+
+
+def setting_row(
+    setting: Setting,
+    args: argparse.Namespace,
+    config: dict[str, str],
+    where: Callable[[str], str],
+) -> tuple[str, str, str, bool]:
+    """(key, value as shown, where it comes from, whether it is valid),
+    following resolve_settings()."""
+    cli = cli_value(setting.key, args)
+    if cli is not None:
+        option = setting.option
+        if setting.key == ENV_CACHE:
+            option = "-l/--cache" if cli == "true" else "--no-cache"
+        raw, source = cli, f"command line ({option})"
+    elif os.environ.get(setting.key):
+        raw, source = os.environ[setting.key], "environment"
+    elif config.get(setting.key):
+        raw, source = config[setting.key], where(setting.key)
+    else:
+        raw, source = setting.default(), "default"
+    try:
+        value = setting.show(raw)
+    except AppError as exc:
+        return setting.key, raw or "(empty)", f"{source}; {exc}", False
+    if (
+        setting.key == ENV_LOG_LEVEL
+        and args.verbose
+        and LOG_LEVELS.index(value) < LOG_LEVELS.index("info")
+    ):
+        value, source = "info", f"{source}, raised to info by -v"
+    return setting.key, value, source, True
+
+
+def token_report(
+    args: argparse.Namespace, config: dict[str, str], where: Callable[[str], str]
+) -> str:
+    """Where the token comes from, as resolve_token() looks for it; never
+    the token itself."""
+    if args.token:
+        return "command line (-t/--token, deprecated)"
+    if args.token_file:
+        if args.token_file == "-":
+            return "command line (-K/--token-file, stdin)"
+        return f"command line (-K/--token-file {readable(args.token_file)})"
+    candidates = (
+        (os.environ, ENV_TOKEN_FILE, "environment"),
+        (os.environ, ENV_TOKEN, "environment"),
+        (config, ENV_TOKEN_FILE, ""),
+        (config, ENV_TOKEN, ""),
+        (os.environ, ENV_LEGACY_TOKEN_FILE, "environment, fallback"),
+        (os.environ, ENV_LEGACY_TOKEN, "environment, fallback"),
+    )
+    for values, key, origin in candidates:
+        value = values.get(key)
+        if not value:
+            continue
+        source = f"{origin} ({key})" if origin else f"{where(key)[:-1]}, {key})"
+        if key.startswith("FILE__"):
+            source += f": {readable(value)}"
+        return source
+    return "not set: the API is used anonymously (60 requests per hour)"
+
+
+def readable(path: str) -> str:
+    file = Path(expand_tilde(path))
+    return (
+        f"{file} ({'readable' if os.access(file, os.R_OK) and file.is_file() else 'not readable'})"
+    )
+
+
+def cache_report(path: Path) -> str:
+    if not path.exists():
+        return f"{path} (not found)"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError) as exc:
+        return f"{path} (unreadable: {exc})"
+    return f"{path} (found, {len(data)} entries)"
+
+
+def actions_report(raw_extra: str) -> str:
+    extras: list[str] = []
+    with contextlib.suppress(AppError):
+        if show_actions(raw_extra) != "(none)":
+            extras = split_actions([raw_extra])
+    names = {action.lower() for action in (*BUILTIN_ACTIONS, *extras)}
+    return f"{len(names)} tracked ({len(BUILTIN_ACTIONS)} built-in, {len(extras)} extra)"
+
+
+def path_report(arg: str) -> str:
+    """What an update PATH resolves to (see collect_files), or why it fails."""
+    path = Path(arg)
+    try:
+        if not path.exists():
+            raise AppError("does not exist")
+        if path.is_file():
+            return "file"
+        if not path.is_dir():
+            raise AppError("not a file or directory")
+        root = find_root(path)
+    except AppError as exc:
+        return f"error: {exc}"
+    count = len(root_files(root))
+    return f"{root} ({count} file{'' if count == 1 else 's'})"
+
+
+def show_config(args: argparse.Namespace) -> int:
+    """
+    The report of the `config` command (every setting) and of --show-config
+    (the settings of the command it is appended to): each value and where it
+    comes from, then the runtime (token source, cache, tracked actions and,
+    for update, what each PATH resolves to). Nothing is contacted or changed.
+    """
+    early = args.log_level or os.environ.get(ENV_LOG_LEVEL) or DEFAULT_LOG_LEVEL
+    configure_logging(early if early in LOG_LEVELS else DEFAULT_LOG_LEVEL)
+    config_file, explicit = config_location(args)
+    lines: dict[str, int] = {}
+    config = load_config(config_file, explicit, lines)
+
+    def where(key: str) -> str:
+        return f"config file ({config_file.name}:{lines.get(key, '?')})"
+
+    command = args.command
+    rows = [
+        setting_row(setting, args, config, where)
+        for setting in SETTINGS
+        if command == "config" or command in setting.commands
+    ]
+    values = {key: value for key, value, _, _ in rows}
+    mode = next(
+        (
+            m
+            for m in (args.color, os.environ.get(ENV_COLOR), config.get(ENV_COLOR))
+            if m in COLOR_MODES
+        ),
+        "auto",
+    )
+    color = mode == "always" or (
+        mode == "auto" and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    )
+    style = make_style(color, unicode_ok(sys.stdout))
+
+    found = "found" if config_file.is_file() else "not found"
+    print(f"{PROG_NAME} {__version__}")
+    print(f"Config file: {config_file} ({found})")
+    print(f"\n{style.bold}Settings{f' ({command})' if command != 'config' else ''}{style.reset}")
+    key_width = max(len(key) for key, _, _, _ in rows)
+    value_width = max(len(value) for _, value, _, _ in rows)
+    for key, value, source, ok in rows:
+        tint = style.blue if ok else style.red
+        print(f"  {key:<{key_width}}  {value:<{value_width}}  {tint}{source}{style.reset}")
+
+    cache_file = values.get(ENV_CACHE_FILE) or show_text(
+        resolve(None, ENV_CACHE_FILE, config, str(default_cache_path()))
+    )
+    raw_extra = cli_value(ENV_EXTRA, args) or resolve(None, ENV_EXTRA, config)
+    runtime = [("python", f"{sys.version.split()[0]} ({sys.executable})")]
+    if command in ("config", "update"):
+        runtime.append(
+            ("git", shutil.which("git") or "not found (needed for directories that are not a root)")
+        )
+    if command in ("config", "update", "fetch"):
+        runtime.append(("token", token_report(args, config, where)))
+    runtime.append(("cache", cache_report(Path(cache_file))))
+    runtime.append(("actions", actions_report(raw_extra)))
+    print(f"\n{style.bold}Runtime{style.reset}")
+    width = max(len(name) for name, _ in runtime)
+    for name, value in runtime:
+        print(f"  {name:<{width}}  {value}")
+
+    if command == "update":
+        paths = args.paths or ["."]
+        print(f"\n{style.bold}Paths{style.reset}")
+        width = max(len(arg) for arg in paths)
+        for arg in paths:
+            print(f"  {arg:<{width}}  {path_report(arg)}")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
@@ -1347,6 +1650,14 @@ def cmd_list(_args: argparse.Namespace, settings: Settings) -> int:
 COMMANDS = {"update": cmd_update, "fetch": cmd_fetch, "list": cmd_list}
 
 
+def run(args: argparse.Namespace) -> int:
+    """Show the settings (config, --show-config) or run the command."""
+    if args.command == "config" or getattr(args, "show_config", False):
+        return show_config(args)
+    settings = resolve_settings(args)
+    return COMMANDS[args.command](args, settings)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -1366,8 +1677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        settings = resolve_settings(args)
-        return COMMANDS[args.command](args, settings)
+        return run(args)
     except AppError as exc:
         STATUS.clear()
         print(f"Error: {exc}", file=sys.stderr)
