@@ -1,0 +1,25 @@
+# Tool settings of update_actions.py. It is run directly or through a link,
+# not installed as a package, and needs only the standard library.
+[project]
+name = "update-actions"
+description = "Update GitHub Actions in workflow files to their latest major versions"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+dynamic = ["version"]
+
+[tool.setuptools]
+py-modules = ["update_actions"]
+
+[tool.setuptools.dynamic]
+version = { attr = "update_actions.__version__" }
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "PL", "RUF"]
