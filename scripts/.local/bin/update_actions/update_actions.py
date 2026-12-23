@@ -36,7 +36,7 @@ from typing import Any
 
 # Semantic version: MAJOR for breaking CLI or behavior changes, MINOR for new
 # features, PATCH for fixes. Bump it with every change to this script.
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 # Canonical program name for the version output (GNU: a constant, never
 # derived from argv[0]); usage and error messages use the invoked name (PROG).
@@ -362,8 +362,8 @@ Examples:
   {PROG} update
   {PROG} update -l ../repo1 ../repo2/.github/workflows
   {PROG} update -n src/app
-  {PROG} refresh -K ~/.config/pr-manager/github_token
-  gh auth token | {PROG} refresh -K -
+  {PROG} fetch -K ~/.config/pr-manager/github_token
+  gh auth token | {PROG} fetch -K -
   {PROG} list -T 12h
 """
 
@@ -503,21 +503,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     update.add_argument("paths", nargs="*", metavar="PATH", help="repository, directory or file")
 
-    refresh = commands.add_parser(
-        "refresh",
+    # Like `git fetch`: get the latest versions into the cache, change no
+    # repository; `update` applies them
+    fetch = commands.add_parser(
+        "fetch",
         parents=[common],
         allow_abbrev=False,
-        help="fetch the latest versions and write the cache",
+        help="fetch the latest versions into the cache",
         description=(
             f"{PROG_NAME} {__version__}\n"
             "Fetch the latest version of every tracked action (or of the ones given)\n"
             "and write the cache, ignoring the TTL, then report what changed.\n"
-            "Processes no repository."
+            "Changes no repository."
         ),
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    refresh.add_argument("refresh_actions", nargs="*", metavar="ACTION", help="tracked action")
+    fetch.add_argument("fetch_actions", nargs="*", metavar="ACTION", help="tracked action")
 
     commands.add_parser(
         "list",
@@ -963,17 +965,17 @@ def resolve_versions(
     cache: Cache,
     token: str,
     *,
-    refresh: bool,
+    fetch: bool,
 ) -> Resolved:
     """
-    The latest version of every action. `update` (refresh false) reads fresh
+    The latest version of every action. `update` (fetch false) reads fresh
     entries from the cache and writes fetched versions back when the cache
-    is on; `refresh` fetches everything and always writes. Fetching runs in
+    is on; `fetch` fetches everything and always writes. Fetching runs in
     parallel. When the cache is written, a failed fetch falls back to the
     cached version, if any.
     """
-    use_cache = settings.cache and not refresh
-    write_cache = settings.cache or refresh
+    use_cache = settings.cache and not fetch
+    write_cache = settings.cache or fetch
     now = int(time.time())
     result = Resolved({}, set())
     to_fetch: list[str] = []
@@ -1183,7 +1185,7 @@ def rewrite(
             return f"{match.group('prefix')}{ref}@{new}"
         if latest_major < major:
             log.info(
-                "Keeping %s@%s: newer than the latest known %s (stale cache? run 'refresh')",
+                "Keeping %s@%s: newer than the latest known %s (stale cache? run 'fetch')",
                 ref,
                 old,
                 new,
@@ -1219,7 +1221,7 @@ def cmd_update(args: argparse.Namespace, settings: Settings) -> int:
     cache = Cache(settings.cache_file)
     if settings.cache:
         cache.load()
-    resolved = resolve_versions(needed, settings, cache, token, refresh=False)
+    resolved = resolve_versions(needed, settings, cache, token, fetch=False)
     missing = [action for action in needed if action.lower() not in resolved.latest]
 
     style = make_style(settings.color, unicode_ok(sys.stdout))
@@ -1258,9 +1260,9 @@ def cmd_update(args: argparse.Namespace, settings: Settings) -> int:
     return 1 if missing else 0
 
 
-def cmd_refresh(args: argparse.Namespace, settings: Settings) -> int:
+def cmd_fetch(args: argparse.Namespace, settings: Settings) -> int:
     actions: list[str] = []
-    for name in args.refresh_actions:
+    for name in args.fetch_actions:
         if not ACTION_RE.fullmatch(name):
             raise AppError(f"Invalid action name: '{name}' (expected OWNER/REPO)")
         if name.lower() not in settings.tracked_lc:
@@ -1274,18 +1276,18 @@ def cmd_refresh(args: argparse.Namespace, settings: Settings) -> int:
     cache = Cache(settings.cache_file)
     cache.load()
     before = {action: cache.version(action) for action in actions}
-    resolved = resolve_versions(actions, settings, cache, token, refresh=True)
-    print_refresh_report(
+    resolved = resolve_versions(actions, settings, cache, token, fetch=True)
+    print_fetch_report(
         actions, before, resolved, make_style(settings.color, unicode_ok(sys.stdout))
     )
     return 1 if resolved.failed else 0
 
 
-def print_refresh_report(
+def print_fetch_report(
     actions: Sequence[str], before: dict[str, str], resolved: Resolved, style: Style
 ) -> None:
     """
-    What refresh did for every action, compared with the version cached
+    What fetch did for every action, compared with the version cached
     before: updated (v6 -> v8), lowered (the latest major went down, e.g. a
     tag was deleted), new (not cached before), unchanged or failed (the
     cached version, if any, is kept). Then a summary line.
@@ -1313,13 +1315,11 @@ def print_refresh_report(
     if counts["lowered"]:
         summary += f", {counts['lowered']} lowered"
     if counts["failed"]:
-        line = (
-            f"{style.red}Refreshed {len(actions)} action(s): {summary}, {counts['failed']} failed"
-        )
+        line = f"{style.red}Fetched {len(actions)} action(s): {summary}, {counts['failed']} failed"
     elif counts["updated"] + counts["new"] + counts["lowered"]:
-        line = f"{style.green}{style.check}Refreshed {len(actions)} action(s): {summary}"
+        line = f"{style.green}{style.check}Fetched {len(actions)} action(s): {summary}"
     else:
-        line = f"{style.dim}{style.check}Refreshed {len(actions)} action(s): {summary}"
+        line = f"{style.dim}{style.check}Fetched {len(actions)} action(s): {summary}"
     print(f"\n{line}{style.reset}")
 
 
@@ -1344,7 +1344,7 @@ def cmd_list(_args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-COMMANDS = {"update": cmd_update, "refresh": cmd_refresh, "list": cmd_list}
+COMMANDS = {"update": cmd_update, "fetch": cmd_fetch, "list": cmd_list}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

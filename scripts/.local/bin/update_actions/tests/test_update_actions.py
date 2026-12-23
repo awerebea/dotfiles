@@ -198,7 +198,7 @@ class CommandLineTest(Base):
             with self.subTest(args=args):
                 r = self.run_main(*args)
                 self.assertEqual(r.code, 0)
-                self.assertEqual(r.out, "update-actions 3.0.0\n")
+                self.assertEqual(r.out, "update-actions 3.1.0\n")
 
     def test_help(self) -> None:
         for args in (["help"], ["-h"], ["list", "--help"], ["update", "-h"]):
@@ -221,7 +221,7 @@ class CommandLineTest(Base):
             ("list", "-n"): "unrecognized arguments: -n",
             ("list", "--no-cache"): "unrecognized arguments: --no-cache",
             ("list", "extra"): "unrecognized arguments: extra",
-            ("refresh", "-l"): "unrecognized arguments: -l",
+            ("fetch", "-l"): "unrecognized arguments: -l",
             ("update", "-t", "a", "-K", "f"): "not allowed with argument",
             ("list", "-L", "loud"): "invalid choice",
             ("list", "--color", "pink"): "invalid choice",
@@ -238,8 +238,8 @@ class CommandLineTest(Base):
             ("list", "-T", "5x"): "Invalid value for cache TTL",
             ("list", "-a", "noslash"): "Invalid action name",
             ("update", str(self.tmp / "nope")): "Path does not exist",
-            ("refresh", "foo/bar"): "Not a tracked action",
-            ("refresh", "bad"): "Invalid action name",
+            ("fetch", "foo/bar"): "Not a tracked action",
+            ("fetch", "bad"): "Invalid action name",
         }
         for args, message in cases.items():
             with self.subTest(args=args):
@@ -283,7 +283,7 @@ class CommandLineTest(Base):
             text=True,
             check=False,
         )
-        self.assertEqual(r.stdout, "update-actions 3.0.0\n")
+        self.assertEqual(r.stdout, "update-actions 3.1.0\n")
 
 
 class RewriteTest(Base):
@@ -482,7 +482,7 @@ class FetchTest(Base):
             ["v3", "v1.2.3"],
             ["v10.1.0", "v10-rc", "10.5.0"],
         )
-        r = self.run_main("refresh", "actions/checkout")
+        r = self.run_main("fetch", "actions/checkout")
         self.assertEqual(r.code, 0, r.err)
         self.assertIn("actions/checkout  new        v10", r.out)
         self.assertEqual(len(self.calls()), 3)
@@ -490,7 +490,7 @@ class FetchTest(Base):
     def test_too_many_pages(self) -> None:
         self.serve("actions/checkout", *([["v1"]] * 3))
         with mock.patch.object(ua, "MAX_PAGES", 2):
-            r = self.run_main("refresh", "actions/checkout")
+            r = self.run_main("fetch", "actions/checkout")
         self.assertEqual(r.code, 1)
         self.assertIn("more than 2 pages of tags", r.err)
 
@@ -507,13 +507,13 @@ class FetchTest(Base):
 
     def test_no_version_tags(self) -> None:
         self.serve("actions/checkout", ["latest", "release-1"])
-        r = self.run_main("refresh", "actions/checkout")
+        r = self.run_main("fetch", "actions/checkout")
         self.assertEqual(r.code, 1)
         self.assertIn("no version tags", r.err)
 
     def test_connection_error(self) -> None:
         r = self.run_main(
-            "refresh", "actions/checkout", env={"UPDATE_ACTIONS_API_URL": "http://127.0.0.1:9"}
+            "fetch", "actions/checkout", env={"UPDATE_ACTIONS_API_URL": "http://127.0.0.1:9"}
         )
         self.assertEqual(r.code, 1)
         self.assertIn("Could not fetch actions/checkout:", r.err)
@@ -588,14 +588,14 @@ class CacheTest(Base):
     def test_unreadable_cache_is_ignored(self) -> None:
         self.cache.parent.mkdir(parents=True)
         self.cache.write_text("{not json")
-        r = self.run_main("refresh", "actions/checkout")
+        r = self.run_main("fetch", "actions/checkout")
         self.assertEqual(r.code, 0, r.err)
         self.assertIn("Ignoring unreadable cache file", r.err)
         self.assertEqual(json.loads(self.cache.read_text())["actions/checkout"]["version"], "v5")
 
     def test_cache_file_setting(self) -> None:
         other = self.tmp / "elsewhere" / "cache.json"
-        r = self.run_main("refresh", "actions/cache", env={"UPDATE_ACTIONS_CACHE_FILE": str(other)})
+        r = self.run_main("fetch", "actions/cache", env={"UPDATE_ACTIONS_CACHE_FILE": str(other)})
         self.assertEqual(r.code, 0, r.err)
         self.assertIn("actions/cache", json.loads(other.read_text()))
         self.assertFalse(self.cache.exists())
@@ -621,7 +621,7 @@ class CacheTest(Base):
         self.assertEqual(self.calls(), [])
 
 
-class RefreshReportTest(Base):
+class FetchReportTest(Base):
     @staticmethod
     def report(stdout: str) -> dict[str, tuple[str, str]]:
         rows = {}
@@ -644,7 +644,7 @@ class RefreshReportTest(Base):
             }
         )
         r = self.run_main(
-            "refresh",
+            "fetch",
             "actions/checkout",
             "ACTIONS/CACHE",
             "actions/setup-node",
@@ -666,7 +666,7 @@ class RefreshReportTest(Base):
             },
         )
         self.assertIn(
-            "Refreshed 6 action(s): 1 updated, 1 new, 1 unchanged, 1 lowered, 2 failed", r.out
+            "Fetched 6 action(s): 1 updated, 1 new, 1 unchanged, 1 lowered, 2 failed", r.out
         )
         self.assertNotIn("\033", r.out)
         data = json.loads(self.cache.read_text())
@@ -677,15 +677,20 @@ class RefreshReportTest(Base):
     def test_color_and_utf8(self) -> None:
         self.write_cache({"actions/checkout": "v3", "actions/cache": "v4"})
         with mock.patch.object(ua, "unicode_ok", return_value=True):
-            r = self.run_main("refresh", "actions/checkout", "actions/cache", "--color", "always")
+            r = self.run_main("fetch", "actions/checkout", "actions/cache", "--color", "always")
         self.assertEqual(r.code, 0, r.err)
         self.assertIn("\033[1mACTION", r.out)
         self.assertIn("\033[0;32mupdated    v3 \u2192 v5\033[0m", r.out)
         self.assertIn("\033[2munchanged  v4\033[0m", r.out)
-        self.assertIn("\033[0;32m\u2713 Refreshed 2 action(s): 1 updated", r.out)
+        self.assertIn("\033[0;32m\u2713 Fetched 2 action(s): 1 updated", r.out)
 
-    def test_refresh_all_tracked(self) -> None:
+    def test_refresh_is_gone(self) -> None:
         r = self.run_main("refresh")
+        self.assertEqual(r.code, 2)
+        self.assertIn("invalid choice: 'refresh'", r.err)
+
+    def test_fetch_all_tracked(self) -> None:
+        r = self.run_main("fetch")
         self.assertEqual(r.code, 1)  # most fixtures are missing (404)
         self.assertEqual(len(self.calls()), 21)
         self.assertEqual(len(self.report(r.out)), 21)
@@ -756,7 +761,7 @@ class SettingsTest(Base):
 
 class TokenTest(Base):
     def first_auth(self, *args: str, env: dict[str, str] | None = None, stdin: str = "") -> Any:
-        r = self.run_main("refresh", "actions/checkout", *args, env=env, stdin=stdin)
+        r = self.run_main("fetch", "actions/checkout", *args, env=env, stdin=stdin)
         self.assertEqual(r.code, 0, r.err)
         self.assertNotIn("secret-", r.err)
         return self.calls()[-1]["auth"], r.err
@@ -788,12 +793,12 @@ class TokenTest(Base):
         self.assertIsNone(auth)
 
     def test_token_file_errors(self) -> None:
-        r = self.run_main("refresh", "-K", str(self.tmp / "nope"))
+        r = self.run_main("fetch", "-K", str(self.tmp / "nope"))
         self.assertEqual(r.code, 1)
         self.assertIn("Cannot read GitHub token file", r.err)
         empty = self.tmp / "empty"
         empty.write_text(" \n")
-        r = self.run_main("refresh", "-K", str(empty))
+        r = self.run_main("fetch", "-K", str(empty))
         self.assertEqual(r.code, 1)
         self.assertIn("Empty GitHub token", r.err)
         self.assertEqual(self.calls(), [])

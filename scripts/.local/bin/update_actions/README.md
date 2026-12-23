@@ -1,9 +1,9 @@
 # update-actions
 
 A Python CLI (`update-actions`) that updates GitHub Actions in workflow files to their
-latest major versions, and keeps a local cache of those versions that can be refreshed and
+latest major versions, and keeps a local cache of those versions that can be fetched and
 inspected without touching any repository. It is the Python port of `update_actions.sh`
-2.2.0 from the DevOps tools repository; the version output is `update-actions 3.0.0`.
+2.3.0 from the DevOps tools repository; the version output is `update-actions 3.1.0`.
 
 ## Install
 
@@ -20,7 +20,7 @@ not one itself (see Paths).
 | Command | What it does |
 |---|---|
 | `update [PATH...]` | Update the workflow and composite action files of the repositories or single files given as `PATH` (default: `.`). Only the tracked actions those files use are looked up |
-| `refresh [ACTION...]` | Fetch the latest version of every tracked action (or of the ones given) and write the cache, ignoring the TTL, then report what changed (`v6 -> v8`). Processes no repository |
+| `fetch [ACTION...]` | Fetch the latest version of every tracked action (or of the ones given) and write the cache, ignoring the TTL, then report what changed (`v6 -> v8`). Changes no repository, like `git fetch`; `update` applies the versions |
 | `list` | Show the tracked actions with their cached version, fetch time and status (`fresh`, `expired`, `not cached`). Makes no API calls |
 | `version`, `help` | Show the version or the help and exit |
 
@@ -57,10 +57,10 @@ update-actions update -l ../repo1 ../repo2
 update-actions update -n src/app
 update-actions update .github/workflows/ci.yml
 
-# Refresh the cache only (for example from cron), all actions or some
-update-actions refresh
-update-actions refresh actions/checkout actions/cache
-gh auth token | update-actions refresh -K -
+# Fetch into the cache only (for example from cron), all actions or some
+update-actions fetch
+update-actions fetch actions/checkout actions/cache
+gh auth token | update-actions fetch -K -
 
 # Inspect the cache
 update-actions list -T 12h
@@ -118,14 +118,14 @@ under `.github/actions/` (composite actions).
 
 With `-l` (or `UPDATE_ACTIONS_CACHE=true`) `update` uses a fresh entry without an API call; a
 missing or expired one is fetched and written back, and if that fetch fails the stale entry
-is used with a warning. `refresh` always fetches and writes, keeping the old entry of an
+is used with a warning. `fetch` always fetches and writes, keeping the old entry of an
 action it could not fetch. Entries of the 1.x format (a plain `"v4"`) are read as entries
 without a fetch time, and entries of actions no longer tracked are kept. The file is written
 atomically.
 
-## Refresh report
+## Fetch report
 
-`refresh` reports every action against the version cached before the run, colored by status
+`fetch` reports every action against the version cached before the run, colored by status
 (green `updated`, cyan `new`, dimmed `unchanged`, yellow `lowered` when the latest major went
 down, red `failed`, where the cached version is kept):
 
@@ -137,7 +137,7 @@ actions/setup-node         unchanged  v7
 hashicorp/setup-terraform  new        v4
 dorny/test-reporter        failed     v3 (kept)
 
-Refreshed 5 action(s): 2 updated, 1 new, 1 unchanged, 1 failed
+Fetched 5 action(s): 2 updated, 1 new, 1 unchanged, 1 failed
 ```
 
 `update` prints the files it changes and each change (`actions/checkout v4 -> v5`), then a
@@ -195,7 +195,7 @@ shell history.
 updated; with the cache on, a stale entry used instead does not count); `2` invalid usage;
 `130` interrupted.
 
-## Differences from update_actions.sh 2.2.0
+## Differences from update_actions.sh 2.3.0
 
 - Paths: a directory is no longer resolved by walking up to any parent with
   `.github/workflows`, and the 1.x fallback that used the YAML files directly in a plain
